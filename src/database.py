@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import asynccontextmanager
 import aiosqlite
 import logging
 import json
@@ -30,7 +32,13 @@ def message_ids(record: dict, list_field: str, legacy_field: str) -> list[int]:
 class Database:
     def __init__(self, db_path: str):
         self.db_path = db_path
+        # Shared runtime reader is never upgraded to a writer. SQLite WAL
+        # does not permit upgrading a stale read snapshot after another
+        # connection commits (SQLITE_BUSY_SNAPSHOT, despite busy_timeout).
         self._conn: Optional[aiosqlite.Connection] = None
+        self._writer: Optional[aiosqlite.Connection] = None
+        self._writer_lock=asyncio.Lock()
+        self._reader_lock=asyncio.Lock()
 
     # ── Schema migrations ─────────────────────────────────────────────────────
     # Add new SQL strings here (append only — never edit existing entries).
@@ -160,13 +168,30 @@ class Database:
     ]
 
     async def connect(self):
-        self._conn = await aiosqlite.connect(self.db_path)
+        # Migrations run alone, before workers start. Retain their transaction
+        # semantics, then close that read/write handle completely.
+        self._conn = await aiosqlite.connect(self.db_path,timeout=10)
         self._conn.row_factory = aiosqlite.Row
-        await self._conn.execute("PRAGMA journal_mode=WAL")
-        await self._conn.execute("PRAGMA foreign_keys=ON")
-        await self._conn.execute("PRAGMA busy_timeout=10000")
-        await self._create_tables()
-        await self._run_migrations()
+        try:
+            async with self._conn.execute("PRAGMA journal_mode=WAL") as cur:
+                await cur.fetchone()
+            await self._conn.execute("PRAGMA foreign_keys=ON")
+            await self._conn.execute("PRAGMA busy_timeout=10000")
+            await self._create_tables()
+            await self._run_migrations()
+            await self._conn.close()
+            self._conn=None
+            # Runtime readers can safely overlap other connections' commits.
+            # query_only makes accidental writes through this handle fail fast.
+            self._conn=await aiosqlite.connect(self.db_path,timeout=10,isolation_level=None)
+            self._conn.row_factory=aiosqlite.Row
+            await self._conn.execute("PRAGMA query_only=ON")
+            self._writer=await aiosqlite.connect(self.db_path,timeout=10,isolation_level=None)
+            await self._writer.execute("PRAGMA foreign_keys=ON")
+            await self._writer.execute("PRAGMA busy_timeout=10000")
+        except BaseException:
+            await self.close()
+            raise
         logger.info(f"Database connected: {self.db_path}")
 
     async def _run_migrations(self):
@@ -209,8 +234,12 @@ class Database:
             logger.info(f"DB schema updated to version {len(self._MIGRATIONS)}.")
 
     async def close(self):
+        if self._writer:
+            await self._writer.close()
+            self._writer=None
         if self._conn:
             await self._conn.close()
+            self._conn=None
 
     async def _create_tables(self):
         await self._conn.executescript("""
@@ -264,11 +293,11 @@ class Database:
     # ── Communities ───────────────────────────────────────────────────────────
 
     async def get_communities(self) -> List[dict]:
-        async with self._conn.execute("SELECT * FROM communities") as cur:
+        async with self._read("SELECT * FROM communities") as cur:
             return [dict(r) for r in await cur.fetchall()]
 
     async def get_community(self, vk_id: int) -> Optional[dict]:
-        async with self._conn.execute(
+        async with self._read(
             "SELECT * FROM communities WHERE vk_id = ?", (vk_id,)
         ) as cur:
             row = await cur.fetchone()
@@ -283,7 +312,7 @@ class Database:
         published_topic_id: int,
         suggested_topic_id: int,
     ):
-        await self._conn.execute(
+        await self._write(
             """
             INSERT INTO communities
                 (vk_id, name, screen_name, channel_id, published_topic_id, suggested_topic_id)
@@ -297,17 +326,15 @@ class Database:
             """,
             (vk_id, name, screen_name, channel_id, published_topic_id, suggested_topic_id),
         )
-        await self._conn.commit()
 
     _LAST_ID_COL = {"published": "last_post_id", "suggested": "last_suggest_id"}
     _TOPIC_COL = {"published": "published_topic_id", "suggested": "suggested_topic_id"}
 
     async def update_community_last_id(self, vk_id: int, post_type: str, post_id: int):
         col = self._LAST_ID_COL[post_type]
-        await self._conn.execute(
+        await self._write(
             f"UPDATE communities SET {col} = MAX({col}, ?) WHERE vk_id = ?", (post_id, vk_id)
         )
-        await self._conn.commit()
 
     # ── Posts ─────────────────────────────────────────────────────────────────
 
@@ -320,27 +347,23 @@ class Database:
         content_json: str,
     ) -> Optional[int]:
         try:
-            async with self._conn.execute(
+            return await self._write(
                 """
                 INSERT INTO posts (vk_post_id, community_id, post_type, tg_topic_id, content_json)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (vk_post_id, community_id, post_type, tg_topic_id, content_json),
-            ) as cur:
-                row_id = cur.lastrowid
-            await self._conn.commit()
-            return row_id
+                (vk_post_id, community_id, post_type, tg_topic_id, content_json),return_id=True,
+            )
         except aiosqlite.IntegrityError:
             return None
 
     async def update_post_message_id(self, post_id: int, tg_message_id: int):
-        await self._conn.execute(
+        await self._write(
             "UPDATE posts SET tg_message_id = ? WHERE id = ?", (tg_message_id, post_id)
         )
-        await self._conn.commit()
 
     async def get_post(self, vk_post_id: int, community_id: int, post_type: str) -> Optional[dict]:
-        async with self._conn.execute(
+        async with self._read(
             "SELECT * FROM posts WHERE vk_post_id=? AND community_id=? AND post_type=?",
             (vk_post_id, community_id, post_type),
         ) as cur:
@@ -348,12 +371,12 @@ class Database:
             return dict(row) if row else None
 
     async def get_post_by_id(self, post_id: int) -> Optional[dict]:
-        async with self._conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)) as cur:
+        async with self._read("SELECT * FROM posts WHERE id = ?", (post_id,)) as cur:
             row = await cur.fetchone()
             return dict(row) if row else None
 
     async def get_posts_by_community(self, community_id: int, post_type: str) -> List[dict]:
-        async with self._conn.execute(
+        async with self._read(
             "SELECT * FROM posts WHERE community_id=? AND post_type=? AND source_deleted=0",
             (community_id, post_type),
         ) as cur:
@@ -361,8 +384,7 @@ class Database:
 
     async def delete_post_by_id(self, post_id: int):
         """Delete post; CASCADE removes its scheduled_channel_posts rows."""
-        await self._conn.execute("DELETE FROM posts WHERE id = ?", (post_id,))
-        await self._conn.commit()
+        await self._write("DELETE FROM posts WHERE id = ?", (post_id,))
 
     # ── Scheduled channel posts ────────────────────────────────────────────────
 
@@ -375,26 +397,22 @@ class Database:
         schedule_time: int,
     ) -> int:
         """Insert a scheduled-post record and return its id."""
-        async with self._conn.execute(
+        return await self._write(
             """
             INSERT INTO scheduled_channel_posts
                 (post_id, channel_id, content_json, is_suggested, schedule_time)
             VALUES (?, ?, ?, ?, ?)
             """,
-            (post_id, channel_id, content_json, int(is_suggested), schedule_time),
-        ) as cur:
-            row_id = cur.lastrowid
-        await self._conn.commit()
-        return row_id
+            (post_id, channel_id, content_json, int(is_suggested), schedule_time),return_id=True,
+        )
 
     async def update_scheduled_post_job_id(self, record_id: int, job_id: str):
-        await self._conn.execute(
+        await self._write(
             "UPDATE scheduled_channel_posts SET job_id = ? WHERE id = ?", (job_id, record_id)
         )
-        await self._conn.commit()
 
     async def get_scheduled_post_record(self, record_id: int) -> Optional[dict]:
-        async with self._conn.execute(
+        async with self._read(
             "SELECT * FROM scheduled_channel_posts WHERE id = ?", (record_id,)
         ) as cur:
             row = await cur.fetchone()
@@ -402,23 +420,22 @@ class Database:
 
     async def get_pending_scheduled_posts(self) -> List[dict]:
         """All pending scheduled posts — used on startup to reload APScheduler."""
-        async with self._conn.execute(
+        async with self._read(
             "SELECT * FROM scheduled_channel_posts WHERE status = 'pending'"
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
     async def get_pending_scheduled_for_post(self, post_id: int) -> List[dict]:
-        async with self._conn.execute(
+        async with self._read(
             "SELECT * FROM scheduled_channel_posts WHERE post_id = ? AND status = 'pending'",
             (post_id,),
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
     async def mark_scheduled_post_sent(self, record_id: int):
-        await self._conn.execute(
+        await self._write(
             "UPDATE scheduled_channel_posts SET status = 'sent',sent_at=strftime('%s','now') WHERE id = ? AND status='sending'", (record_id,)
         )
-        await self._conn.commit()
 
     async def mark_scheduled_post_cancelled(self, record_id: int) -> bool:
         return await self._change(
@@ -436,17 +453,16 @@ class Database:
         return await self._retry_schedule(record_id,moderator_id,allow_uncertain=False)
 
     async def update_scheduled_post_channel_msg_id(self, record_id: int, channel_msg_id: int):
-        await self._conn.execute(
+        await self._write(
             "UPDATE scheduled_channel_posts SET channel_message_id = ? WHERE id = ?",
             (channel_msg_id, record_id),
         )
-        await self._conn.commit()
 
     async def get_sent_channel_post_for_vk_id(
         self, vk_post_id: int, community_id: int
     ) -> Optional[dict]:
         """Find the most recent sent channel publication for this vk_post_id."""
-        async with self._conn.execute(
+        async with self._read(
             """
             SELECT scp.*, p.content_json AS orig_content_json
             FROM scheduled_channel_posts scp
@@ -464,7 +480,7 @@ class Database:
 
     async def get_pending_for_channel(self, channel_id: int) -> List[dict]:
         """All pending scheduled posts for a channel, sorted by time (for board rendering)."""
-        async with self._conn.execute(
+        async with self._read(
             """
             SELECT scp.id, scp.schedule_time, scp.content_json
             FROM scheduled_channel_posts scp
@@ -476,22 +492,20 @@ class Database:
             return [dict(r) for r in await cur.fetchall()]
 
     async def set_schedule_board_msg_id(self, vk_id: int, msg_id: Optional[int]):
-        await self._conn.execute(
+        await self._write(
             "UPDATE communities SET schedule_board_msg_id = ? WHERE vk_id = ?",
             (msg_id, vk_id),
         )
-        await self._conn.commit()
 
     async def set_suggested_board_msg_id(self, vk_id: int, msg_id: Optional[int]):
-        await self._conn.execute(
+        await self._write(
             "UPDATE communities SET suggested_board_msg_id = ? WHERE vk_id = ?",
             (msg_id, vk_id),
         )
-        await self._conn.commit()
 
     async def get_all_pending_with_community(self) -> List[dict]:
         """All pending scheduled posts with community name — for /queue command."""
-        async with self._conn.execute(
+        async with self._read(
             """
             SELECT scp.id, scp.schedule_time, scp.content_json,
                    c.name AS community_name, p.community_id AS community_id
@@ -508,7 +522,7 @@ class Database:
         self, channel_id: int, schedule_ts: int, window: int = DEFAULT_CONFLICT_WINDOW_SECONDS
     ) -> List[dict]:
         """Pending posts for a channel within `window` seconds of schedule_ts."""
-        async with self._conn.execute(
+        async with self._read(
             """
             SELECT id, schedule_time
             FROM scheduled_channel_posts
@@ -523,22 +537,20 @@ class Database:
 
     async def update_post_content_json(self, post_id: int, content_json: str):
         """Update a post's content_json."""
-        await self._conn.execute(
+        await self._write(
             "UPDATE posts SET content_json = ? WHERE id = ?", (content_json, post_id)
         )
-        await self._conn.commit()
 
     async def update_scheduled_post_content_json(self, record_id: int, content_json: str):
         """Update a scheduled post record's content_json."""
-        await self._conn.execute(
+        await self._write(
             "UPDATE scheduled_channel_posts SET content_json = ? WHERE id = ?",
             (content_json, record_id),
         )
-        await self._conn.commit()
 
     async def get_community_by_topic_id(self, topic_id: int) -> Optional[dict]:
         """Find community by either published_topic_id or suggested_topic_id."""
-        async with self._conn.execute(
+        async with self._read(
             "SELECT * FROM communities WHERE published_topic_id = ? OR suggested_topic_id = ?",
             (topic_id, topic_id),
         ) as cur:
@@ -546,7 +558,7 @@ class Database:
             return dict(row) if row else None
 
     async def get_community_by_channel_id(self, channel_id: int) -> Optional[dict]:
-        async with self._conn.execute(
+        async with self._read(
             "SELECT * FROM communities WHERE channel_id = ?", (channel_id,)
         ) as cur:
             row = await cur.fetchone()
@@ -554,7 +566,7 @@ class Database:
 
     async def get_unscheduled_posts_for_topic(self, topic_id: int) -> List[dict]:
         """Posts in a topic that have no pending scheduled channel publication."""
-        async with self._conn.execute(
+        async with self._read(
             """
             SELECT p.*
             FROM posts p
@@ -572,7 +584,7 @@ class Database:
 
     async def get_pending_suggested_count(self, community_id: int) -> int:
         """Count suggested posts for a community that have not yet been published."""
-        async with self._conn.execute(
+        async with self._read(
             """
             SELECT COUNT(*) FROM posts p
             WHERE p.community_id = ? AND p.post_type = 'suggested' AND p.source_deleted=0
@@ -588,7 +600,7 @@ class Database:
 
     async def get_published_count_since(self, community_id: int, since_ts: int) -> int:
         """Count channel posts published (status='sent') since a unix timestamp."""
-        async with self._conn.execute(
+        async with self._read(
             """
             SELECT COUNT(*) FROM scheduled_channel_posts scp
             JOIN posts p ON scp.post_id = p.id
@@ -601,32 +613,28 @@ class Database:
 
     async def set_notifications_muted(self, vk_id: int, muted: bool):
         """Set the notifications_muted flag for a community."""
-        await self._conn.execute(
+        await self._write(
             "UPDATE communities SET notifications_muted = ? WHERE vk_id = ?",
             (int(muted), vk_id),
         )
-        await self._conn.commit()
 
     # ── Pending comment continuations ────────────────────────────────────────
 
     async def create_pending_continuation(
         self, channel_id: int, channel_msg_id: int, continuation_text: str
     ) -> int:
-        async with self._conn.execute(
+        return await self._write(
             """
             INSERT INTO pending_comment_continuations (channel_id, channel_msg_id, continuation_text)
             VALUES (?, ?, ?)
             """,
-            (channel_id, channel_msg_id, continuation_text),
-        ) as cur:
-            row_id = cur.lastrowid
-        await self._conn.commit()
-        return row_id
+            (channel_id, channel_msg_id, continuation_text),return_id=True,
+        )
 
     async def get_pending_continuation(
         self, channel_id: int, channel_msg_id: int
     ) -> Optional[dict]:
-        async with self._conn.execute(
+        async with self._read(
             """
             SELECT * FROM pending_comment_continuations
             WHERE channel_id = ? AND channel_msg_id = ? AND status = 'pending'
@@ -640,7 +648,7 @@ class Database:
         """Pending continuations whose channel-post mirror never showed up in the
         discussion group before `cutoff_ts` — the caller falls back to posting
         them without threading."""
-        async with self._conn.execute(
+        async with self._read(
             """
             SELECT * FROM pending_comment_continuations
             WHERE status = 'pending' AND created_at < ?
@@ -650,26 +658,41 @@ class Database:
             return [dict(r) for r in await cur.fetchall()]
 
     async def mark_continuation_sent(self, continuation_id: int):
-        await self._conn.execute(
+        await self._write(
             "UPDATE pending_comment_continuations SET status = 'sent' WHERE id = ?",
             (continuation_id,),
         )
-        await self._conn.commit()
 
     async def mark_continuation_failed(self, continuation_id: int):
-        await self._conn.execute(
+        await self._write(
             "UPDATE pending_comment_continuations SET status = 'failed' WHERE id = ?",
             (continuation_id,),
         )
-        await self._conn.commit()
 
 
     # Durable delivery -------------------------------------------------------
+    @asynccontextmanager
+    async def _read(self,query,params=()):
+        # Avoid concurrent cursors making another ordinary read inherit a
+        # stale WAL snapshot. Queries yield their results before unlocking.
+        async with self._reader_lock:
+            async with self._conn.execute(query,params) as cur:
+                yield cur
+
+    async def _write(self,query,params=(),*,return_id=False):
+        """One single-statement, autocommitted write on the dedicated writer.
+
+        No reader can leave a stale snapshot on this connection, and a failed
+        INSERT cannot strand a transaction. The per-writer lock also prevents
+        unrelated coroutines from interleaving execution/finalization.
+        Multi-step operations continue using their own BEGIN IMMEDIATE handles.
+        """
+        async with self._writer_lock:
+            async with self._writer.execute(query,params) as cur:
+                return cur.lastrowid if return_id else cur.rowcount>0
+
     async def _change(self, query, params=()) -> bool:
-        async with self._conn.execute(query, params) as cur:
-            changed = cur.rowcount > 0
-        await self._conn.commit()
-        return changed
+        return await self._write(query,params)
 
     async def recover_deliveries(self):
         # A process killed during an external send cannot know whether it was
@@ -683,7 +706,7 @@ class Database:
         await self._change("UPDATE lifecycle_alerts SET notification_status='uncertain' WHERE notification_status='sending'")
 
     async def get_due_deliveries(self, limit=50):
-        async with self._conn.execute(
+        async with self._read(
             "SELECT * FROM posts WHERE delivery_status='pending' AND source_deleted=0 AND next_attempt_at<=? ORDER BY id LIMIT ?",
             (int(time.time()), limit),
         ) as cur:
@@ -713,7 +736,7 @@ class Database:
         )
 
     async def get_catchup(self, community_id: int, post_type: str):
-        async with self._conn.execute(
+        async with self._read(
             "SELECT * FROM poll_catchup WHERE community_id=? AND post_type=?",
             (community_id,post_type),
         ) as cur:
@@ -841,7 +864,7 @@ class Database:
             ("scheduled","scheduled_channel_posts","status"),
             ("continuations","pending_comment_continuations","status"),
         ):
-            async with self._conn.execute(f"SELECT {column}, COUNT(*) FROM {table} GROUP BY {column}") as cur:
+            async with self._read(f"SELECT {column}, COUNT(*) FROM {table} GROUP BY {column}") as cur:
                 result[key]={r[0]:r[1] for r in await cur.fetchall()}
         return result
 
@@ -852,7 +875,7 @@ class Database:
             sql="SELECT id,channel_id,schedule_time,status,channel_message_id,channel_message_ids FROM scheduled_channel_posts WHERE status IN ('uncertain','failed') ORDER BY id DESC LIMIT ? OFFSET ?"
         else:
             raise ValueError("invalid delivery kind")
-        async with self._conn.execute(sql,(limit,offset)) as cur:
+        async with self._read(sql,(limit,offset)) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
     @staticmethod
@@ -928,7 +951,7 @@ class Database:
         )
 
     async def get_forward(self, channel_id: int, channel_msg_id: int):
-        async with self._conn.execute("SELECT * FROM forwarded_channel_posts WHERE channel_id=? AND channel_msg_id=?",(channel_id,channel_msg_id)) as cur:
+        async with self._read("SELECT * FROM forwarded_channel_posts WHERE channel_id=? AND channel_msg_id=?",(channel_id,channel_msg_id)) as cur:
             row=await cur.fetchone()
             return dict(row) if row else None
 
@@ -949,7 +972,7 @@ class Database:
         await self._change("DELETE FROM forwarded_channel_posts WHERE created_at<?",(int(time.time())-86400,))
 
     async def get_ready_continuations(self):
-        async with self._conn.execute(
+        async with self._read(
             """SELECT p.*,f.chat_id,f.message_id FROM pending_comment_continuations p
                JOIN forwarded_channel_posts f ON p.channel_id=f.channel_id AND p.channel_msg_id=f.channel_msg_id
                WHERE p.status='pending'"""
@@ -957,7 +980,7 @@ class Database:
             return [dict(r) for r in await cur.fetchall()]
 
     async def get_reserved_for_channel(self,channel_id: int):
-        async with self._conn.execute(
+        async with self._read(
             """SELECT id,post_id,CASE WHEN status='sent' THEN COALESCE(sent_at,schedule_time) ELSE schedule_time END AS schedule_time,status
                FROM scheduled_channel_posts WHERE channel_id=? AND
                (status IN ('pending','processing','sending','uncertain') OR
@@ -973,7 +996,7 @@ class Database:
         )
 
     async def get_due_source_deletions(self,limit=20):
-        async with self._conn.execute(
+        async with self._read(
             "SELECT * FROM posts WHERE source_delete_status='pending' AND source_delete_next_attempt<=? ORDER BY id LIMIT ?",
             (int(time.time()),limit),
         ) as cur:
@@ -988,7 +1011,7 @@ class Database:
 
     # Moderator and channel-policy APIs ---------------------------------------
     async def get_channel_policy(self,channel_id: int):
-        async with self._conn.execute("SELECT start_min,end_min,interval_min FROM channel_policy WHERE channel_id=?",(channel_id,)) as cur:
+        async with self._read("SELECT start_min,end_min,interval_min FROM channel_policy WHERE channel_id=?",(channel_id,)) as cur:
             row=await cur.fetchone()
             return dict(row) if row else None
 
@@ -1004,7 +1027,7 @@ class Database:
         )
 
     async def get_channel_schedule(self,channel_id: int,start_ts: int,end_ts: int):
-        async with self._conn.execute(
+        async with self._read(
             """SELECT s.*,p.tg_topic_id,p.tg_message_id,p.community_id,p.moderation_status,p.override_text
                FROM scheduled_channel_posts s JOIN posts p ON p.id=s.post_id
                WHERE s.channel_id=? AND s.schedule_time>=? AND s.schedule_time<? AND s.status<>'cancelled'
@@ -1015,7 +1038,7 @@ class Database:
 
     async def get_moderation_posts(self,community_id: int,status=None,limit=20,offset=0):
         status=None if status=="all" else status
-        async with self._conn.execute(
+        async with self._read(
             """SELECT * FROM posts WHERE community_id=? AND source_deleted=0 AND delivery_status='sent'
                AND (id>=1000000000 OR NOT EXISTS(SELECT 1 FROM bootstrap_state WHERE id=1))
                AND (? IS NULL OR moderation_status=?)
@@ -1025,7 +1048,7 @@ class Database:
             return [dict(r) for r in await cur.fetchall()]
 
     async def get_moderation_events(self,post_id: int,limit=20):
-        async with self._conn.execute("SELECT * FROM moderation_events WHERE post_id=? ORDER BY id DESC LIMIT ?",(post_id,limit)) as cur:
+        async with self._read("SELECT * FROM moderation_events WHERE post_id=? ORDER BY id DESC LIMIT ?",(post_id,limit)) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
     @staticmethod
@@ -1296,23 +1319,23 @@ class Database:
 
 
     async def get_forum_group_id(self):
-        async with self._conn.execute("SELECT group_id FROM forum_binding WHERE id=1") as cur:
+        async with self._read("SELECT group_id FROM forum_binding WHERE id=1") as cur:
             row=await cur.fetchone()
             return row[0] if row else None
 
     async def get_topic_binding_metadata(self):
         rows=await self.get_communities()
         group=await self.get_forum_group_id()
-        async with self._conn.execute(
+        async with self._read(
             """SELECT p.community_id,COUNT(*) FROM scheduled_channel_posts s JOIN posts p ON p.id=s.post_id
                WHERE s.status IN ('pending','processing','sending','uncertain') GROUP BY p.community_id"""
         ) as cur:
             active={r[0]:r[1] for r in await cur.fetchall()}
-        async with self._conn.execute(
+        async with self._read(
             """SELECT id,community_id,post_type,tg_topic_id FROM posts WHERE delivery_status IN ('pending','sending') AND source_deleted=0"""
         ) as cur:
             pending=[dict(r) for r in await cur.fetchall()]
-        async with self._conn.execute(
+        async with self._read(
             """SELECT 'schedule' AS kind,s.id,p.community_id,s.channel_id FROM scheduled_channel_posts s JOIN posts p ON p.id=s.post_id
                WHERE s.status IN ('pending','processing','sending','uncertain')"""
         ) as cur:
@@ -1381,7 +1404,7 @@ class Database:
             await conn.commit()
 
     async def get_general_panel_state(self,group_id):
-        async with self._conn.execute("SELECT * FROM general_panel_state WHERE group_id=?",(group_id,)) as cur:
+        async with self._read("SELECT * FROM general_panel_state WHERE group_id=?",(group_id,)) as cur:
             row=await cur.fetchone()
             return dict(row) if row else None
 
@@ -1490,12 +1513,12 @@ class Database:
         return await self.get_bootstrap_state()
 
     async def get_bootstrap_state(self):
-        async with self._conn.execute("SELECT * FROM bootstrap_state WHERE id=1") as cur:
+        async with self._read("SELECT * FROM bootstrap_state WHERE id=1") as cur:
             row=await cur.fetchone()
             return dict(row) if row else None
 
     async def get_bootstrap_lane(self,community_id,post_type):
-        async with self._conn.execute("SELECT * FROM bootstrap_lanes WHERE community_id=? AND post_type=?",(community_id,post_type)) as cur:
+        async with self._read("SELECT * FROM bootstrap_lanes WHERE community_id=? AND post_type=?",(community_id,post_type)) as cur:
             row=await cur.fetchone()
             return dict(row) if row else None
 
@@ -1680,7 +1703,7 @@ class Database:
     async def get_bootstrap_candidates(self,community_id=None,limit=20,offset=0,status="bootstrap_review",topic_id=None):
         if status=="all":
             status=None
-        async with self._conn.execute(
+        async with self._read(
             """SELECT * FROM posts WHERE source_deleted=0 AND (? IS NULL OR community_id=?)
                AND (? IS NULL OR tg_topic_id=?) AND
                ((? IS NULL AND (delivery_status LIKE 'bootstrap_%' OR bootstrap_resolution='present_unlinked'))
@@ -1763,11 +1786,11 @@ class Database:
         state=await self.get_bootstrap_state()
         if not state:
             return {"enabled":False,"lanes":[],"counts":{}}
-        async with self._conn.execute("SELECT * FROM bootstrap_lanes ORDER BY community_id,post_type") as cur:
+        async with self._read("SELECT * FROM bootstrap_lanes ORDER BY community_id,post_type") as cur:
             lanes=[dict(r) for r in await cur.fetchall()]
-        async with self._conn.execute("SELECT delivery_status,COUNT(*) FROM posts WHERE bootstrap_resolution IS NOT NULL GROUP BY delivery_status") as cur:
+        async with self._read("SELECT delivery_status,COUNT(*) FROM posts WHERE bootstrap_resolution IS NOT NULL GROUP BY delivery_status") as cur:
             counts={r[0]:r[1] for r in await cur.fetchall()}
-        async with self._conn.execute("SELECT COUNT(*) FROM bootstrap_conflicts") as cur:
+        async with self._read("SELECT COUNT(*) FROM bootstrap_conflicts") as cur:
             conflicts=(await cur.fetchone())[0]
         return dict(state,enabled=True,lanes=lanes,counts=counts,conflicts=conflicts)
 
@@ -1783,7 +1806,7 @@ class Database:
             WHERE id=? AND source_deleted=0 AND attention_flags<>?""",(encoded,"open" if flags else "clear",post_id,encoded))
 
     async def get_attention_posts(self,community_id=None,status='open',limit=20,offset=0):
-        async with self._conn.execute("""SELECT * FROM posts WHERE source_deleted=0 AND delivery_status='sent'
+        async with self._read("""SELECT * FROM posts WHERE source_deleted=0 AND delivery_status='sent'
             AND (? IS NULL OR community_id=?) AND attention_status=?
             ORDER BY attention_updated_at DESC,id DESC LIMIT ? OFFSET ?""",(community_id,community_id,status,max(1,min(100,limit)),max(0,offset))) as cur:
             return [dict(r) for r in await cur.fetchall()]
@@ -1803,14 +1826,14 @@ class Database:
             return True
 
     async def get_moderation_journal(self,community_id=None,limit=20,offset=0):
-        async with self._conn.execute("""SELECT e.*,p.community_id,p.vk_post_id,p.post_type,p.tg_topic_id,p.tg_message_id
+        async with self._read("""SELECT e.*,p.community_id,p.vk_post_id,p.post_type,p.tg_topic_id,p.tg_message_id
             FROM moderation_events e JOIN posts p ON p.id=e.post_id WHERE (? IS NULL OR p.community_id=?)
             ORDER BY e.id DESC LIMIT ? OFFSET ?""",(community_id,community_id,max(1,min(200,limit)),max(0,offset))) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
     # Independent deduplicated reminder digests ----------------------------
     async def get_reminder_policy(self):
-        async with self._conn.execute('SELECT enabled,waiting_hours,evening_hour FROM reminder_policy WHERE id=1') as cur:
+        async with self._read('SELECT enabled,waiting_hours,evening_hour FROM reminder_policy WHERE id=1') as cur:
             row=await cur.fetchone()
         return {'enabled':bool(row['enabled']),'waiting_hours':row['waiting_hours'],'evening_hour':row['evening_hour']} if row else {'enabled':True,'waiting_hours':2,'evening_hour':20}
 
@@ -1826,7 +1849,7 @@ class Database:
         return await self._change('INSERT OR IGNORE INTO reminder_claims(key) VALUES(?)',(key,))
 
     async def get_waiting_moderation_counts(self,before_ts):
-        async with self._conn.execute("""SELECT community_id,COUNT(*) AS count FROM posts WHERE source_deleted=0
+        async with self._read("""SELECT community_id,COUNT(*) AS count FROM posts WHERE source_deleted=0
             AND delivery_status='sent' AND moderation_status IN ('pending','approved') AND created_at<=?
             AND (NOT EXISTS(SELECT 1 FROM bootstrap_state) OR id>=1000000000) GROUP BY community_id""",(int(before_ts),)) as cur:
             return [dict(r) for r in await cur.fetchall()]
@@ -1837,7 +1860,7 @@ class Database:
             WHERE id=? AND status='sent'""",(baseline_json,layout,report_anchor_id,record_id))
 
     async def get_lifecycle_due(self,now_ts,lookback_seconds,interval_seconds,limit=10):
-        async with self._conn.execute("""SELECT s.*,p.community_id,p.vk_post_id,p.post_type,p.content_json AS source_content_json,
+        async with self._read("""SELECT s.*,p.community_id,p.vk_post_id,p.post_type,p.content_json AS source_content_json,
             p.tg_topic_id,p.tg_message_id,p.source_date FROM scheduled_channel_posts s JOIN posts p ON p.id=s.post_id
             JOIN communities c ON c.vk_id=p.community_id WHERE s.status='sent' AND s.lifecycle_status='active'
              AND s.channel_id=c.channel_id AND s.channel_message_id IS NOT NULL AND s.sent_at>=?
@@ -1870,16 +1893,16 @@ class Database:
         FROM lifecycle_alerts a JOIN scheduled_channel_posts s ON s.id=a.record_id JOIN posts p ON p.id=s.post_id"""
 
     async def get_lifecycle_alert(self,alert_id):
-        async with self._conn.execute(self._LIFECYCLE_SELECT+' WHERE a.id=?',(alert_id,)) as cur:
+        async with self._read(self._LIFECYCLE_SELECT+' WHERE a.id=?',(alert_id,)) as cur:
             row=await cur.fetchone()
             return dict(row) if row else None
 
     async def get_lifecycle_alerts(self,status='open',limit=30,offset=0):
-        async with self._conn.execute(self._LIFECYCLE_SELECT+' WHERE a.status=? ORDER BY a.id DESC LIMIT ? OFFSET ?',(status,max(1,min(200,limit)),max(0,offset))) as cur:
+        async with self._read(self._LIFECYCLE_SELECT+' WHERE a.status=? ORDER BY a.id DESC LIMIT ? OFFSET ?',(status,max(1,min(200,limit)),max(0,offset))) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
     async def get_pending_lifecycle_notifications(self,limit=10):
-        async with self._conn.execute(self._LIFECYCLE_SELECT+" WHERE a.notification_status='pending' AND a.status='open' ORDER BY a.id LIMIT ?",(limit,)) as cur:
+        async with self._read(self._LIFECYCLE_SELECT+" WHERE a.notification_status='pending' AND a.status='open' ORDER BY a.id LIMIT ?",(limit,)) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
     async def claim_lifecycle_notification(self,alert_id):
@@ -1970,9 +1993,9 @@ class Database:
             return alert_id
 
     async def get_moderation_stats(self):
-        async with self._conn.execute("SELECT event,COUNT(*) AS count FROM moderation_events GROUP BY event") as cur:
+        async with self._read("SELECT event,COUNT(*) AS count FROM moderation_events GROUP BY event") as cur:
             counts={r['event']:r['count'] for r in await cur.fetchall()}
-        async with self._conn.execute("""SELECT COALESCE(json_extract(details,'$.reason'),'не указана') AS reason,COUNT(*) AS count
+        async with self._read("""SELECT COALESCE(json_extract(details,'$.reason'),'не указана') AS reason,COUNT(*) AS count
             FROM moderation_events WHERE event='moderate' AND new_status='reject' AND (details IS NULL OR json_valid(details)) GROUP BY reason""") as cur:
             reasons={r['reason']:r['count'] for r in await cur.fetchall()}
         if reasons:
