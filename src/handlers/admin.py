@@ -244,6 +244,11 @@ async def show_review(message,db,config,args=()):
                 lines.append("  Уже известные Telegram ID: " + ", ".join(known[:20]))
         if len(rows) > page_size:
             lines.append(f"Следующая страница: /review {category} {page + 1}")
+    count_legacy=getattr(db,"count_legacy_review_deliveries",None)
+    if callable(count_legacy):
+        archive=await count_legacy()
+        if isinstance(archive,dict) and sum(archive.values()):
+            lines.append(f"\n📁 Архив миграции: {archive.get('inbound',0)} входящих, {archive.get('scheduled',0)} публикаций. Старая история сохранена, повторная отправка заблокирована.")
     lines.append(
         "\nСначала откройте нужный топик/канал и проверьте наличие объявления. "
         "Затем: <code>/resolve inbound 123 sent 456,457</code> (все Telegram ID) "

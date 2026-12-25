@@ -868,14 +868,25 @@ class Database:
         return result
 
     async def get_review_deliveries(self, kind: str, limit=30, offset=0):
+        # During date-bootstrap, imported low-ID records cannot be operated on
+        # by /resolve. Never present those historical rows as actionable work.
+        live=" AND (id>=1000000000 OR NOT EXISTS(SELECT 1 FROM bootstrap_state))"
         if kind=="inbound":
-            sql="SELECT id,community_id,vk_post_id,delivery_status AS status,tg_message_id,tg_message_ids,tg_topic_id,created_at FROM posts WHERE source_deleted=0 AND delivery_status IN ('uncertain','failed') ORDER BY id DESC LIMIT ? OFFSET ?"
+            sql="SELECT id,community_id,vk_post_id,delivery_status AS status,tg_message_id,tg_message_ids,tg_topic_id,created_at FROM posts WHERE source_deleted=0 AND delivery_status IN ('uncertain','failed')"
         elif kind=="scheduled":
-            sql="SELECT id,channel_id,schedule_time,status,channel_message_id,channel_message_ids FROM scheduled_channel_posts WHERE status IN ('uncertain','failed') ORDER BY id DESC LIMIT ? OFFSET ?"
+            sql="SELECT id,channel_id,schedule_time,status,channel_message_id,channel_message_ids FROM scheduled_channel_posts WHERE status IN ('uncertain','failed')"
         else:
             raise ValueError("invalid delivery kind")
-        async with self._read(sql,(limit,offset)) as cur:
+        async with self._read(sql+live+" ORDER BY id DESC LIMIT ? OFFSET ?",(limit,offset)) as cur:
             return [dict(r) for r in await cur.fetchall()]
+
+    async def count_legacy_review_deliveries(self):
+        if await self.get_bootstrap_state() is None:return {"inbound":0,"scheduled":0}
+        async with self._read("SELECT COUNT(*) FROM posts WHERE id<1000000000 AND source_deleted=0 AND delivery_status IN ('uncertain','failed')") as cur:
+            inbound=(await cur.fetchone())[0]
+        async with self._read("SELECT COUNT(*) FROM scheduled_channel_posts WHERE id<1000000000 AND status IN ('uncertain','failed')") as cur:
+            scheduled=(await cur.fetchone())[0]
+        return {"inbound":inbound,"scheduled":scheduled}
 
     @staticmethod
     def _valid_reconcile_ids(ids):

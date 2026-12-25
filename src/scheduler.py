@@ -8,6 +8,7 @@ scheduler. If the run_date is already past, the post is sent immediately.
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -28,6 +29,10 @@ _db = None
 _config = None
 _refresh_board_fn = None
 _active_tasks = set()
+# The duration of the API upload is not part of the planned slot. Wait
+# briefly for the actual interval rather than labelling a known no-send as uncertain.
+MAX_SPACING_WAIT_SECONDS=15*60
+SPACING_RECHECK_SECONDS=2
 
 
 def init(bot, db, config, refresh_board_fn=None):
@@ -133,6 +138,41 @@ async def cancel_active_deliveries():
     await asyncio.gather(*tasks,return_exceptions=True)
 
 
+async def _await_scheduled_send_slot(record_id,record,*,wait_limit=MAX_SPACING_WAIT_SECONDS):
+    """Never enter sending until the atomic real-delivery spacing guard allows it.
+
+    Keep status processing while waiting: no Telegram operation has begun,
+    so restart recovery can safely return it to pending. A true unknown
+    external send remains separate and is never automatically retried.
+    """
+    deadline=time.monotonic()+max(0,wait_limit)
+    logged=False
+    while True:
+        if record.get("policy_start_min") is not None and not record.get("manual_override"):
+            from schedule_policy import inside_window
+            now=int(time.time())
+            policy={"start_min":record["policy_start_min"],"end_min":record["policy_end_min"],
+                    "interval_min":record["policy_interval_seconds"]//60}
+            if now-record["schedule_time"]>60 and not inside_window(now,policy,_config.tz):
+                return "quiet_window"
+        if await _db.begin_scheduled_send(record_id):
+            return "started"
+        current=await _db.get_scheduled_post_record(record_id)
+        if not current or current["status"]!="processing":
+            return "gone"
+        fresh_post=await _db.get_post_by_id(record["post_id"])
+        if not fresh_post or fresh_post.get("source_deleted"):
+            await _db.mark_scheduled_post_cancelled(record_id)
+            return "gone"
+        remaining=deadline-time.monotonic()
+        if remaining<=0:
+            return "blocked"
+        if not logged:
+            logger.info("Scheduled record %s waiting for confirmed channel delivery interval",record_id)
+            logged=True
+        await asyncio.sleep(min(SPACING_RECHECK_SECONDS,remaining))
+
+
 async def _execute_scheduled_post(record_id: int):
     """Claim the durable record before doing any external work."""
     if _bot is None or _db is None:
@@ -173,29 +213,26 @@ async def _execute_scheduled_post(record_id: int):
                 await safe_call(_refresh_board_fn(orig_post["community_id"]),logger,"Could not refresh schedule board")
             return
 
-        # For newly planned jobs, a delayed execution may cross a quiet
-        # window or collide with a preceding actual delivery. Grandfathered
-        # legacy dates retain their original semantics. Never shift silently.
-        if (record.get("policy_start_min") is not None and not record.get("manual_override")):
-            from schedule_policy import inside_window
-            policy={"start_min":record["policy_start_min"],"end_min":record["policy_end_min"],
-                    "interval_min":record["policy_interval_seconds"]//60}
-            if datetime.now().timestamp()-record["schedule_time"]>60 and not inside_window(int(datetime.now().timestamp()),policy,_config.tz):
-                await _db.mark_scheduled_uncertain(record_id)
-                logger.warning("Delayed record %s reached quiet window; review required",record_id)
-                return
-        if not await _db.begin_scheduled_send(record_id):
-            current=await _db.get_scheduled_post_record(record_id)
-            if current and current["status"]=="processing":
-                fresh_post=await _db.get_post_by_id(record["post_id"])
-                if not fresh_post or fresh_post.get("source_deleted"):
-                    await _db.mark_scheduled_post_cancelled(record_id)
-                    return
-                await _db.mark_scheduled_uncertain(record_id)
+        # Exact slot boundaries need not match API receipt timestamps. Wait
+        # for actual spacing instead of turning a two-second drift into a
+        # false uncertain delivery. Recheck quiet hours throughout the wait.
+        slot=await _await_scheduled_send_slot(record_id,record)
+        if slot!="started":
+            if slot in ("blocked","quiet_window"):
+                # No external send was started; this is a known no-send, not
+                # an ambiguous delivery. Keep it available for explicit retry.
+                await _db.mark_scheduled_post_failed(record_id)
+                reason="достигнут конец окна публикаций" if slot=="quiet_window" else "интервал/предыдущая отправка не освободились за 15 минут"
+                logger.warning("Scheduled record %s not sent: %s",record_id,slot)
+                kb=get_failed_publish_keyboard(record_id)
+                if orig_post.get("tg_message_id"):
+                    await safe_call(_bot.edit_message_reply_markup(chat_id=_config.GROUP_ID,message_id=orig_post["tg_message_id"],reply_markup=kb),logger,"Could not set retry keyboard")
                 await safe_call(_bot.send_message(
-                    chat_id=_config.GROUP_ID,text="⚠️ Публикация остановлена: пересечение с реальной отправкой. Проверьте /review.",
-                    message_thread_id=orig_post.get("tg_topic_id"),reply_to_message_id=orig_post.get("tg_message_id"),
+                    chat_id=_config.GROUP_ID,text=f"⚠️ Публикация не отправлена: {reason}. Выберите другое свободное время или повторите.",
+                    message_thread_id=orig_post.get("tg_topic_id"),reply_to_message_id=orig_post.get("tg_message_id"),reply_markup=kb,
                 ),logger,"Could not send schedule-conflict alert")
+                if _refresh_board_fn:
+                    await safe_call(_refresh_board_fn(orig_post["community_id"]),logger,"Could not refresh schedule board")
             return
         tracker = TrackedSender(_bot, lambda ids: _db.save_channel_message_ids(record_id,ids))
         subscriber_kwargs={}
