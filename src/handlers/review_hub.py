@@ -247,6 +247,7 @@ async def _detail(message,db,config,section,rid):
                "Причины: "+escape(", ".join(f"{ {'outdated':'неактуально','suspicious':'подозрительное','other':'другое'}.get(k,k)}: {v}" for k,v in (row.get("reasons") or {}).items())),
                f"Сигналов: {row.get('reporter_count',row.get('count',1))}",
                "Публичная публикация не меняется автоматически. Проверьте факты."]
+        kb.row(InlineKeyboardButton(text="📖 Описания и переписка подписчиков",callback_data=f"subdlg:list:{rid}:0"))
         if section=="reports_done":
             lines.append(f"Решение: { {'reviewed':'Проверено','dismissed':'Отклонено'}.get(row.get('resolution'),'—')} · админ #{row.get('moderator_id') or '—'} · {_fmt(row.get('resolved_at'),config)}")
         else:

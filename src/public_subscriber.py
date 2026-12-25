@@ -80,6 +80,27 @@ async def init_subscriber_features(db):
         );
         CREATE INDEX IF NOT EXISTS subscriber_report_rate ON subscriber_report_events(reporter_key,created_at);
         CREATE TABLE IF NOT EXISTS subscriber_secrets (key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS subscriber_report_details (
+          event_id INTEGER PRIMARY KEY, reporter_id INTEGER, description TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS subscriber_report_prompts (
+          chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+          kind TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL,
+          PRIMARY KEY(chat_id,message_id)
+        );
+        CREATE TABLE IF NOT EXISTS subscriber_report_questions (
+          id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL, moderator_id INTEGER NOT NULL,
+          prompt_chat_id INTEGER NOT NULL, prompt_message_id INTEGER NOT NULL,
+          question TEXT NOT NULL, status TEXT NOT NULL, question_message_id INTEGER,
+          answer TEXT, created_at INTEGER NOT NULL, answered_at INTEGER,
+          UNIQUE(prompt_chat_id,prompt_message_id)
+        );
+        CREATE INDEX IF NOT EXISTS subscriber_questions_event ON subscriber_report_questions(event_id,id);
+        UPDATE subscriber_report_questions SET status='uncertain' WHERE status='sending';
+        DELETE FROM subscriber_report_prompts WHERE created_at<strftime('%s','now')-86400;
+        UPDATE subscriber_report_details SET reporter_id=NULL WHERE event_id IN (
+          SELECT e.id FROM subscriber_report_events e JOIN subscriber_report_cases c ON c.id=e.case_id WHERE c.status!='open'
+        );
         UPDATE subscriber_navigation SET status='uncertain' WHERE status='sending';
         UPDATE subscriber_navigation SET pinned=0 WHERE status='sent';
         UPDATE subscriber_publications SET companion_status='uncertain' WHERE companion_status='sending';
@@ -163,6 +184,7 @@ async def mark_report_publication_removed(db,record_id):
         await conn.execute("UPDATE subscriber_publications SET removed=1 WHERE record_id=?",(record_id,))
         await conn.execute("""UPDATE subscriber_report_cases SET status='resolved',resolved_at=?,updated_at=?,
             resolution='publication_removed' WHERE id=? AND status='open'""",(now,now,record_id))
+        await conn.execute("UPDATE subscriber_report_details SET reporter_id=NULL WHERE event_id IN (SELECT id FROM subscriber_report_events WHERE case_id=?)",(record_id,))
         await conn.commit()
 
 
@@ -217,8 +239,10 @@ async def find_report_publication(db,config,token):
     return row if row and selected(config,row["channel_id"],"REPORTS") else None
 
 
-async def submit_report(db,config,token,reporter_id,reason,*,now=None):
+async def submit_report(db,config,token,reporter_id,reason,*,now=None,description=None,contact=False):
     if reason not in REASONS or reporter_id <= 0 or not TOKEN_PATTERN.fullmatch(token):
+        return "invalid",None
+    if description is not None and (not isinstance(description,str) or len(description)>1500):
         return "invalid",None
     now=int(time.time()) if now is None else int(now)
     async with aiosqlite.connect(db.db_path, timeout=10) as conn:
@@ -247,7 +271,11 @@ async def submit_report(db,config,token,reporter_id,reason,*,now=None):
         if rate["day"]>=REPORT_LIMIT_DAY or (rate["hour"] or 0)>=REPORT_LIMIT_HOUR:
             return "limited",None
         await conn.execute("INSERT OR IGNORE INTO subscriber_report_cases(id,created_at,updated_at) VALUES(?,?,?)",(rid,now,now))
-        await conn.execute("INSERT INTO subscriber_report_events(case_id,reporter_key,reason,created_at) VALUES(?,?,?,?)",(rid,reporter_key,reason,now))
+        async with conn.execute("INSERT INTO subscriber_report_events(case_id,reporter_key,reason,created_at) VALUES(?,?,?,?)",(rid,reporter_key,reason,now)) as cur:
+            event_id=cur.lastrowid
+        if contact or description is not None:
+            await conn.execute("INSERT INTO subscriber_report_details(event_id,reporter_id,description) VALUES(?,?,?)",
+                (event_id,reporter_id if contact else None,description or ''))
         await conn.execute("UPDATE subscriber_report_cases SET updated_at=? WHERE id=?",(now,rid))
         await conn.commit()
     return ("aggregated" if case else "new"),rid
@@ -288,6 +316,8 @@ async def resolve_report_case(db,id,action,moderator_id):
         async with conn.execute("""UPDATE subscriber_report_cases SET status='resolved',resolution=?,moderator_id=?,
              resolved_at=?,updated_at=? WHERE id=? AND status='open'""",(action,moderator_id,now,now,id)) as cur:
             changed=cur.rowcount==1
+        if changed:
+            await conn.execute("UPDATE subscriber_report_details SET reporter_id=NULL WHERE event_id IN (SELECT id FROM subscriber_report_events WHERE case_id=?)",(id,))
         await conn.commit()
     return changed
 
