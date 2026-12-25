@@ -178,7 +178,7 @@ def build_caption(content: dict, limit: int = MAX_CAPTION, is_suggested: bool = 
 
 
 def build_channel_caption(content: dict, limit: int, is_suggested: bool) -> tuple[str, Optional[str]]:
-    """Both VK lanes retain exact overflow for the linked discussion."""
+    """Legacy split helper for existing moderation and lifecycle records."""
     return _split_caption(content,limit,is_suggested)
 
 
@@ -301,17 +301,50 @@ def _rendered_units(html_text: str) -> int:
     return _telegram_units(html.unescape(re.sub(r"<[^>]+>", "", html_text)))
 
 
-async def _confirmed_no_discussion(bot,channel_id):
-    """Only a successful, exact channel metadata response may select fallback."""
-    if not channel_id:
-        return False
-    try:
-        chat=await asyncio.wait_for(bot.get_chat(channel_id),timeout=10)
-        return (getattr(chat,"id",None)==channel_id and getattr(chat,"type",None)=="channel"
-                and hasattr(chat,"linked_chat_id") and chat.linked_chat_id is None)
-    except Exception as exc:
-        logger.warning("Discussion metadata unavailable for channel %s (%s); retaining confirmed-comment policy",channel_id,type(exc).__name__)
-        return False
+def build_channel_text_messages(content, is_suggested=False, limit=MAX_TEXT):
+    """All author text stays in channel messages; do not strip split boundaries.
+
+    Source/contact and attachment links follow the last portion exactly once.
+    Build and validate every part before sending the album or first text.
+    """
+    text,attachments,footer=_caption_parts(content,is_suggested)
+    tail=_join(attachments,footer)
+    full=_join(html.escape(text),tail)
+    if _rendered_units(full)<=limit:
+        return [full]
+    plain=_split_plain(text,limit)
+    chunks=[html.escape(part) for part in plain]
+    if _rendered_units(tail)<=limit:
+        if chunks and _rendered_units(_join(chunks[-1],tail))<=limit:
+            chunks[-1]=_join(chunks[-1],tail)
+        elif plain and (budget:=limit-_rendered_units(tail)-_telegram_units(SEP))>0:
+            # Keep some author text with the footer rather than generating a
+            # separate footer-only post when the last text chunk is full.
+            last=plain[-1]
+            count=_utf16_prefix_index(last[::-1],min(budget,max(512,_telegram_units(last)//4)))
+            cut=len(last)-count
+            if 0<cut<len(last):
+                # Prefer the nearest following word boundary, without making
+                # the final part exceed its available UTF-16 budget.
+                space=last.find(" ",cut,min(len(last),cut+40))
+                if space>0 and space<len(last)-1:cut=space
+                chunks[-1]=html.escape(last[:cut])
+                chunks.append(_join(html.escape(last[cut:]),tail))
+            else:chunks.append(tail)
+        else:chunks.append(tail)
+    else:
+        # Rare attachment-heavy posts: keep each HTML link intact instead of
+        # truncating it or silently discarding author text/metadata.
+        for block in [*attachments.split("\n"),footer]:
+            if not block:continue
+            if _rendered_units(block)>limit:
+                raise ValueError("An attachment label exceeds Telegram text limit")
+            if chunks and _rendered_units(_join(chunks[-1],block))<=limit:
+                chunks[-1]=_join(chunks[-1],block)
+            else:chunks.append(block)
+    if not chunks or any(not part or _rendered_units(part)>limit for part in chunks):
+        raise ValueError("Invalid channel text layout")
+    return chunks
 
 
 async def _send_publication(
@@ -327,7 +360,8 @@ async def _send_publication(
     """Shared delivery path. Only the destination differs between real and preview.
 
     Returns the existing (IDs, legacy continuation, photo failures) tuple.
-    Both lanes return an untruncated remainder for the linked-discussion worker.
+    New publications always return continuation=None: every text part is
+    delivered directly in the channel and tracked by its confirmed ID.
     """
     destination = {"chat_id":chat_id}
     if message_thread_id not in (None,1):
@@ -341,16 +375,19 @@ async def _send_publication(
 
     # Render before sending any media; a formatting error cannot leave a
     # partially sent album. The same layout is used by both destinations.
-    full_html, _ = build_channel_caption(content,999_999,is_suggested)
-    body, body_remainder = build_channel_caption(content,MAX_TEXT,is_suggested)
-    # Resolve layout before any message is sent. Unknown metadata keeps the
-    # durable linked-discussion path; only verified absence permits channel replies.
-    no_discussion=bool(body_remainder and await _confirmed_no_discussion(bot,target_channel_id))
-    if no_discussion:
-        body,body_remainder=_split_caption(content,MAX_TEXT,is_suggested,note="💬 Продолжение описания — в следующих сообщениях")
-    fits_as_caption = _rendered_units(full_html) <= MAX_CAPTION
-    caption = full_html if fits_as_caption else None
-    continuation = None
+    bodies=build_channel_text_messages(content,is_suggested)
+    fits_as_caption=len(bodies)==1 and _rendered_units(bodies[0])<=MAX_CAPTION
+    caption=bodies[0] if fits_as_caption else None
+    author_body=None
+    if photos and len(bodies)>1:
+        raw,attachments,footer=_caption_parts(content,is_suggested)
+        escaped=html.escape(raw)
+        metadata=_join(attachments,footer)
+        # If the author's entire text fits and only the service links push
+        # it over 4096, place those links in the photo caption instead.
+        if raw and _rendered_units(escaped)<=MAX_TEXT and _rendered_units(metadata)<=MAX_CAPTION:
+            caption=metadata
+            author_body=escaped
     try:
         if photos:
             files = await _download_photos(photos[:10])
@@ -360,11 +397,11 @@ async def _send_publication(
                         msg=await _retry(lambda: bot.send_photo(
                             **destination,photo=files[0],caption=caption,
                             parse_mode="HTML" if caption else None,
-                            **({"reply_markup":report_keyboard} if caption and report_keyboard else {}),
+                            **({"reply_markup":report_keyboard} if fits_as_caption and report_keyboard else {}),
                         ))
                         message_ids.append(msg.message_id)
                         album_anchor_id=msg.message_id
-                        if caption and report_keyboard and subscriber_layout is not None and not preview:
+                        if fits_as_caption and report_keyboard and subscriber_layout is not None and not preview:
                             subscriber_layout["report_anchor_id"]=msg.message_id
                     else:
                         media=[InputMediaPhoto(media=f,caption=caption,parse_mode="HTML") if i==0 and caption
@@ -385,24 +422,22 @@ async def _send_publication(
             else:
                 photos_failed=True
         if not photos_sent or not fits_as_caption:
-            # Bare album + expandable body; remaining text goes to linked comments.
-            rendered=f"<blockquote expandable>{body}</blockquote>" if photos_sent else body
-            msg=await _retry(lambda: bot.send_message(
-                **destination,text=rendered,parse_mode="HTML",
-                disable_web_page_preview=True,reply_to_message_id=album_anchor_id,
-                **({"reply_markup":report_keyboard} if report_keyboard else {}),
-            ))
-            message_ids.append(msg.message_id)
-            if report_keyboard and subscriber_layout is not None and not preview:
-                subscriber_layout["report_anchor_id"]=msg.message_id
-            if body_remainder and no_discussion:
-                reply_anchor=album_anchor_id or msg.message_id
-                for chunk in build_continuation_messages(body_remainder):
-                    reply=await _retry(lambda:bot.send_message(**destination,text=chunk,parse_mode="HTML",
-                        disable_web_page_preview=True,reply_to_message_id=reply_anchor))
-                    message_ids.append(reply.message_id)
-            else:
-                continuation=body_remainder
+            if photos_sent and author_body is not None:bodies=[author_body]
+            # A single long but fitting body is an expandable reply to the
+            # photo/album. Superlong bodies are consecutive, ordinary channel
+            # replies, all anchored to the same album (or first text message).
+            anchor=album_anchor_id
+            for i,body in enumerate(bodies):
+                rendered=f"<blockquote expandable>{body}</blockquote>" if photos_sent and len(bodies)==1 else body
+                markup=report_keyboard if i==len(bodies)-1 else None
+                msg=await _retry(lambda: bot.send_message(
+                    **destination,text=rendered,parse_mode="HTML",disable_web_page_preview=True,
+                    reply_to_message_id=anchor,**({"reply_markup":markup} if markup else {}),
+                ))
+                message_ids.append(msg.message_id)
+                if anchor is None:anchor=msg.message_id
+                if markup and subscriber_layout is not None and not preview:
+                    subscriber_layout["report_anchor_id"]=msg.message_id
         elif album_multiple and report_keyboard:
             if preview:
                 msg=await bot.send_message(**destination,text="Обратная связь по объявлению",
@@ -414,7 +449,7 @@ async def _send_publication(
         # Do not log full request objects, tokens, or author content.
         logger.error("Publication payload failed in destination %s: %s",chat_id,type(exc).__name__)
         raise
-    return message_ids,continuation,photos_failed
+    return message_ids,None,photos_failed
 
 
 async def send_post_to_channel(

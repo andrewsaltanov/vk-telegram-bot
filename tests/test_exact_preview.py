@@ -119,15 +119,17 @@ class PayloadParityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(normalized_calls(a),normalized_calls(b))
             self.assertEqual(content["text"],raw)
 
-    async def test_service_hashtag_in_suggested_overflow_comment(self):
+    async def test_service_hashtag_in_suggested_channel_overflow(self):
         raw="Длинное объявление 😀. " * 350 + "#проверено@yuytnoe_gnezdishko #неизвестный@yuytnoe_gnezdishko"
         content={"text":raw}
         a,b=Recorder(),Recorder()
         pa=await send_post_to_channel(a,CHANNEL,content,True)
         pb=await send_channel_preview(b,GROUP,content,True,message_thread_id=101)
         self.assertEqual(pa,pb)
-        self.assertIn("#проверено #неизвестный@yuytnoe_gnezdishko",pa[1])
-        self.assertNotIn("#проверено@yuytnoe_gnezdishko",pa[1])
+        self.assertIsNone(pa[1])
+        joined="".join(rendered_text(kw["text"]) for method,kw in a.calls if method=="message")
+        self.assertIn("#проверено #неизвестный@yuytnoe_gnezdishko",joined)
+        self.assertNotIn("#проверено@yuytnoe_gnezdishko",joined)
         self.assertEqual(content["text"],raw)
 
     async def test_real_photo_caption_and_preview_have_identical_payload(self):
@@ -158,14 +160,16 @@ class PayloadParityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(a.calls[0][0],"album")
             self.assertEqual(len(a.calls[0][1]["media"]),2)
             text_calls=[kw for method,kw in a.calls if method=="message"]
-            self.assertEqual(len(text_calls),1)
-            self.assertEqual(text_calls[0]["reply_to_message_id"],1)
-            self.assertTrue(text_calls[0]["text"].startswith("<blockquote expandable>"))
-            self.assertLessEqual(_rendered_units(text_calls[0]["text"]),MAX_TEXT)
-            self.assertIn("Последнее слово",pa[1])
-            self.assertIn("Продолжение описания",text_calls[0]["text"])
-            prefix=rendered_text(text_calls[0]["text"]).split("…",1)[0]
-            self.assertEqual(prefix+pa[1],text)
+            self.assertGreater(len(text_calls),1)
+            self.assertTrue(all(kw["reply_to_message_id"]==1 for kw in text_calls))
+            self.assertFalse(any("blockquote" in kw["text"] for kw in text_calls))
+            self.assertTrue(all(_rendered_units(kw["text"])<=MAX_TEXT for kw in text_calls))
+            self.assertIsNone(pa[1])
+            joined="".join(rendered_text(kw["text"]) for kw in text_calls)
+            self.assertTrue(joined.startswith(text))
+            self.assertEqual(joined.count(BRAND_TEXT),1)
+            self.assertIn("https://vk.com/wall-11_321",text_calls[-1]["text"])
+            self.assertEqual(len(pa[0]),2+len(text_calls))
 
     async def test_moderation_superlong_both_lanes_no_truncation_or_manual_warning(self):
         raw=("  Фраза <tag> & 😀\n\n"*600)+"КОНЕЦ"
@@ -197,42 +201,65 @@ class PayloadParityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(prefix+"".join(rendered_text(kw["text"]) for kw in messages[1:-1]),raw)
             self.assertEqual(len(ids),len(set(ids)))
 
-    async def test_verified_no_discussion_full_channel_replies_and_preview(self):
+    async def test_superlong_text_always_in_channel_without_discussion_lookup(self):
         raw=("Квартира & 😀  \n"*1000)+"КОНЕЦ"
         for suggested in (True,False):
             for photos in ([],["a","b"]):
                 content={"text":raw,"photos":photos}
                 a,b=Recorder(),Recorder()
-                for recorder in (a,b):
-                    async def metadata(cid,recorder=recorder):
-                        self.assertEqual(cid,CHANNEL)
-                        self.assertEqual(recorder.calls,[])
-                        return SimpleNamespace(id=cid,type="channel",linked_chat_id=None)
-                    recorder.get_chat=AsyncMock(side_effect=metadata)
+                for recorder in (a,b):recorder.get_chat=AsyncMock(side_effect=AssertionError("No discussion lookup is needed"))
                 with patch("post_sender._download_photos",new=AsyncMock(side_effect=lambda urls:[BufferedInputFile(b"x",f"{i}.jpg") for i,_ in enumerate(urls)])):
                     pa=await send_post_to_channel(a,CHANNEL,content,suggested)
                     pb=await send_channel_preview(b,GROUP,content,suggested,message_thread_id=101,target_channel_id=CHANNEL)
                 self.assertEqual(pa,pb); self.assertIsNone(pa[1])
                 self.assertEqual(normalized_calls(a),normalized_calls(b))
                 messages=[kw for method,kw in a.calls if method=="message"]
-                self.assertIn("в следующих сообщениях",messages[0]["text"])
-                prefix=rendered_text(messages[0]["text"]).split("…",1)[0]
-                chunks="".join(rendered_text(kw["text"]) for kw in messages[1:])
-                self.assertEqual(prefix+chunks.removesuffix("\n\n"+BRAND_TEXT),raw)
+                joined="".join(rendered_text(kw["text"]) for kw in messages)
+                self.assertEqual(joined.removesuffix("\n\n"+BRAND_TEXT),raw)
                 self.assertTrue(all(kw["reply_to_message_id"]==1 for kw in messages[1:]))
                 self.assertTrue(all(_rendered_units(kw["text"])<=MAX_TEXT for kw in messages))
                 self.assertEqual(len(pa[0]),len(set(pa[0])))
+                a.get_chat.assert_not_awaited();b.get_chat.assert_not_awaited()
 
-    async def test_linked_or_unknown_metadata_retains_durable_comment_path(self):
-        content={"text":"длинное объявление "*500}
-        for chat in (SimpleNamespace(id=CHANNEL,type="channel",linked_chat_id=-100333),
-                     SimpleNamespace(id=CHANNEL,type="channel"),
-                     SimpleNamespace(id=-100999,type="channel",linked_chat_id=None),TimeoutError()):
-            recorder=Recorder()
-            recorder.get_chat=AsyncMock(side_effect=chat if isinstance(chat,Exception) else None,return_value=chat)
-            ids,remainder,_=await send_post_to_channel(recorder,CHANNEL,content)
-            self.assertEqual(len(ids),1); self.assertTrue(remainder)
-            self.assertIn("в комментариях",recorder.calls[0][1]["text"])
+    async def test_fit_text_with_album_keeps_exactly_one_expandable_reply(self):
+        raw="Уютная квартира 😀. "*100+"КОНЕЦ"
+        content={"text":raw,"photos":["a","b"],"post_link":"https://vk.com/wall-11_321"}
+        a,b=Recorder(),Recorder()
+        with patch("post_sender._download_photos",new=AsyncMock(side_effect=lambda urls:[BufferedInputFile(b"x",f"{i}.jpg") for i,_ in enumerate(urls)])):
+            pa=await send_post_to_channel(a,CHANNEL,content)
+            pb=await send_channel_preview(b,GROUP,content,message_thread_id=101)
+        self.assertEqual(pa,pb);self.assertIsNone(pa[1]);self.assertEqual(normalized_calls(a),normalized_calls(b))
+        self.assertEqual([method for method,_ in a.calls],["album","message"])
+        body=a.calls[1][1]
+        self.assertEqual(body["reply_to_message_id"],1);self.assertTrue(body["text"].startswith("<blockquote expandable>"))
+        self.assertTrue(rendered_text(body["text"]).startswith(raw));self.assertLessEqual(_rendered_units(body["text"]),MAX_TEXT)
+
+    async def test_author_text_at_limit_with_photos_keeps_one_expandable_reply(self):
+        raw="а"*4096
+        for photos in (["a"],["a","b"]):
+            content={"text":raw,"photos":photos,"post_link":"https://vk.com/wall-11_321"}
+            a,b=Recorder(),Recorder();layout={}
+            with patch("post_sender._download_photos",new=AsyncMock(side_effect=lambda urls:[BufferedInputFile(b"x",f"{i}.jpg") for i,_ in enumerate(urls)])):
+                pa=await send_post_to_channel(a,CHANNEL,content,report_keyboard="report",subscriber_layout=layout)
+                pb=await send_channel_preview(b,GROUP,content,message_thread_id=101,report_keyboard="report")
+            self.assertEqual(normalized_calls(a),normalized_calls(b));self.assertEqual(pa,pb)
+            self.assertIsNone(pa[1]);self.assertEqual(len([m for m,_ in a.calls if m=="message"]),1)
+            self.assertIn(content["post_link"],str(a.calls[0][1]));self.assertNotIn("reply_markup",a.calls[0][1])
+            body=a.calls[-1][1];self.assertEqual(rendered_text(body["text"]),raw)
+            self.assertTrue(body["text"].startswith("<blockquote expandable>"));self.assertEqual(layout["report_anchor_id"],pa[0][-1])
+
+    async def test_superlong_report_buttons_only_at_end_and_source_footer_once(self):
+        raw="Цена 35000 ₽ и условия. "*300+"КОНЕЦ"
+        content={"text":raw,"author_link":"https://vk.com/id42","post_link":"https://vk.com/wall-11_321"}
+        recorder=Recorder();layout={}
+        ids,remainder,_=await send_post_to_channel(recorder,CHANNEL,content,report_keyboard="report",subscriber_layout=layout)
+        self.assertIsNone(remainder);self.assertGreater(len(ids),1)
+        messages=[kw for method,kw in recorder.calls if method=="message"]
+        self.assertTrue(all("reply_markup" not in kw for kw in messages[:-1]))
+        self.assertEqual(messages[-1]["reply_markup"],"report")
+        self.assertEqual(layout["report_anchor_id"],ids[-1])
+        self.assertEqual(sum(kw["text"].count(content["post_link"]) for kw in messages),1)
+        self.assertTrue("".join(rendered_text(kw["text"]) for kw in messages).startswith(raw))
 
     async def test_photo_failure_uses_identical_full_text_fallback(self):
         text="Очень длинное объявление. " * 800 + "Последнее слово."
@@ -246,8 +273,10 @@ class PayloadParityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(normalized_calls(a),normalized_calls(b))
         self.assertTrue(all(call[0]=="message" for call in b.calls))
         self.assertTrue(all("message_thread_id" not in call[1] for call in b.calls))
-        self.assertIn("Последнее слово.",pa[1])
-        self.assertIn("Продолжение описания",b.calls[0][1]["text"])
+        self.assertIsNone(pa[1])
+        self.assertTrue("".join(rendered_text(kw["text"]) for _,kw in b.calls).startswith(text))
+        self.assertIn("Последнее слово.",b.calls[-1][1]["text"])
+        self.assertTrue(all(_rendered_units(kw["text"])<=MAX_TEXT for _,kw in b.calls))
 
 
 class EditorPreviewTests(unittest.IsolatedAsyncioTestCase):
