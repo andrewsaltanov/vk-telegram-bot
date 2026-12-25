@@ -863,7 +863,11 @@ class Database:
             ("scheduled","scheduled_channel_posts","status"),
             ("continuations","pending_comment_continuations","status"),
         ):
-            async with self._read(f"SELECT {column}, COUNT(*) FROM {table} GROUP BY {column}") as cur:
+            # Imported uncertain/failed rows are archive-only under bootstrap.
+            # Keep their actual DB states but do not count them as live problems.
+            where=(f" WHERE NOT (id<1000000000 AND {column} IN ('uncertain','failed') AND EXISTS(SELECT 1 FROM bootstrap_state))"
+                   if key in ("inbound","scheduled") else "")
+            async with self._read(f"SELECT {column}, COUNT(*) FROM {table}{where} GROUP BY {column}") as cur:
                 result[key]={r[0]:r[1] for r in await cur.fetchall()}
         return result
 

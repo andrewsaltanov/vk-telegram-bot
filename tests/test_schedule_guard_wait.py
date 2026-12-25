@@ -90,4 +90,7 @@ class ReviewArchiveTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await db.get_review_deliveries("scheduled"),[])
                 self.assertEqual((await db.get_scheduled_post_record(sid))["status"],"uncertain")
                 self.assertEqual(await db.count_legacy_review_deliveries(),{"inbound":1,"scheduled":1})
+                stats=await db.get_delivery_stats()
+                self.assertEqual(stats["inbound"].get("uncertain"),1)
+                self.assertEqual(stats["scheduled"].get("uncertain",0),0)
             finally:await db.close()

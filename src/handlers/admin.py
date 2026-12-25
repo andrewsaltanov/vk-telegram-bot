@@ -110,6 +110,11 @@ async def cmd_status(message: Message, db: Database, config: Config):
             for key in ("inbound", "scheduled") for status in ("uncertain", "failed")
         ) else "Нет доставок для ручной проверки."
     )
+    count_legacy=getattr(db,"count_legacy_review_deliveries",None)
+    if callable(count_legacy):
+        archive=await count_legacy()
+        if isinstance(archive,dict) and sum(archive.values()):
+            blocks.append(f"📁 В архиве миграции: {archive.get('inbound',0)} входящих и {archive.get('scheduled',0)} публикаций (не требуют повторной отправки).")
     if getattr(config,"BOOTSTRAP_FROM","") or any(
         key.startswith("bootstrap_") for key in stats.get("inbound",{})
     ):
