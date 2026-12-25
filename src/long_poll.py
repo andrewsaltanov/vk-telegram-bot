@@ -8,6 +8,7 @@ docs/superpowers/specs/2026-09-17-vk-long-poll-design.md
 """
 import asyncio
 import logging
+from urllib.parse import urlsplit,urlunsplit
 
 import aiohttp
 import runtime_status
@@ -38,8 +39,13 @@ async def _get_long_poll_session(
                 f"groups.getLongPollServer returned unusable session for group {group_id}"
             )
             return None
-        if not str(resp_data["server"]).startswith(("http://", "https://")):
-            resp_data["server"] = f"https://{resp_data['server']}"
+        raw=str(resp_data['server'])
+        address=urlsplit(raw if '://' in raw else 'https://'+raw)
+        if address.scheme not in ('http','https') or not address.hostname or address.username or address.password or address.fragment:
+            logger.warning('Long Poll endpoint rejected for group %s',group_id)
+            return None
+        # Never send the VK Long Poll session key over cleartext HTTP.
+        resp_data['server']=urlunsplit(('https',address.netloc,address.path,address.query,''))
         return resp_data
     except Exception as e:
         logger.warning(
@@ -102,7 +108,13 @@ async def run_long_poll(comm_cfg, poller) -> None:
                     # History gap — VK supplies a fresh ts to resume from, same session.
                     runtime_status.note(group_id,"long_poll",False,"history_gap")
                     poller.request_published_catchup(group_id)
-                    lp_session["ts"] = data["ts"]
+                    changed_ts=data["ts"]
+                    if changed_ts==lp_session["ts"]:
+                        lp_session=None
+                        await asyncio.sleep(reconnect_delay)
+                        reconnect_delay=min(300,reconnect_delay*2)
+                    else:
+                        lp_session["ts"]=changed_ts
                     continue
                 if failed in (2, 3):
                     # Key expired (2) or session data lost (3) — both need a fresh session.
@@ -117,8 +129,11 @@ async def run_long_poll(comm_cfg, poller) -> None:
                     continue
                 if failed:
                     logger.error(f"Long Poll unexpected failure for group {group_id}: code={failed}")
+                    runtime_status.note(group_id,"long_poll",False,"unexpected_failure")
+                    poller.request_published_catchup(group_id)
                     lp_session = None
-                    await asyncio.sleep(RECONNECT_DELAY_SECONDS)
+                    await asyncio.sleep(reconnect_delay)
+                    reconnect_delay=min(300,reconnect_delay*2)
                     continue
 
                 next_ts = data["ts"]
@@ -130,8 +145,10 @@ async def run_long_poll(comm_cfg, poller) -> None:
                 # expected keys) — treat like a network/protocol error.
                 logger.warning(f"Long Poll malformed response for group {group_id}: {e}")
                 runtime_status.note(group_id,"long_poll",False)
+                poller.request_published_catchup(group_id)
                 lp_session = None
-                await asyncio.sleep(RECONNECT_DELAY_SECONDS)
+                await asyncio.sleep(reconnect_delay)
+                reconnect_delay=min(300,reconnect_delay*2)
                 continue
 
             persisted = True
@@ -149,7 +166,7 @@ async def run_long_poll(comm_cfg, poller) -> None:
                 # under different post_type values).
                 if post.get("post_type") not in ("post", "copy"):
                     continue
-                if post.get("from_id") != -abs(group_id):
+                if post.get("from_id") != -abs(group_id) or post.get("owner_id") != -abs(group_id):
                     continue
                 try:
                     await poller.handle_new_published_post(group_id, post)

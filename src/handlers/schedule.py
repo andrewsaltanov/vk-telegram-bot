@@ -10,7 +10,7 @@ from aiogram import Router, Bot
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, Message, ForceReply
 from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -26,7 +26,7 @@ from config import Config
 from database import Database, ScheduleConflict
 from moderation_quality_warning import warn_about_quality
 from filters import IsAdmin
-from keyboards import get_custom_time_cancel_keyboard, get_schedule_keyboard, get_scheduled_badge
+from keyboards import get_schedule_keyboard, get_scheduled_badge
 from schedule_board import refresh_schedule_board
 from scheduler import execute_scheduled_post
 from scheduler_plans import schedule_direct,sync_plan_ui
@@ -69,17 +69,17 @@ async def handle_schedule_callback(
         if not await _post_context(callback.message,db,config,post,allow_general=True):
             await callback.answer("Действие доступно в рабочем топике этого канала.",show_alert=True)
             return
-        await state.set_state(ScheduleStates.waiting_custom_time)
-        await state.update_data(post_db_id=post_db_id,chat_id=callback.message.chat.id,
-                                topic_id=topic_key(callback.message))
-        await context_reply(callback.message,
-            "⏰ Введите время публикации:\n"
+        prompt=await context_reply(callback.message,
+            "⏰ Ответьте на это сообщение временем публикации:\n"
             "<code>ЧЧ:ММ</code> — сегодня\n"
             "<code>ДД.ММ.ГГГГ ЧЧ:ММ</code> — конкретная дата\n\n"
-            f"Часовой пояс: <b>{config.TIMEZONE}</b>",
+            f"Часовой пояс: <b>{config.TIMEZONE}</b>\n/cancel — отмена.",
             parse_mode="HTML",
-            reply_markup=get_custom_time_cancel_keyboard(post_db_id),
+            reply_markup=ForceReply(selective=True,input_field_placeholder="ЧЧ:ММ"),
         )
+        await state.set_state(ScheduleStates.waiting_custom_time)
+        await state.set_data({"post_db_id":post_db_id,"chat_id":callback.message.chat.id,
+                              "topic_id":topic_key(callback.message),"prompt_id":prompt.message_id})
         await callback.answer()
         return
 
@@ -116,6 +116,14 @@ async def handle_cancel_custom_time(
 ):
     if not await _require_admin(callback, config):
         return
+    data=await state.get_data()
+    if (not callback.message or callback.message.chat.id!=config.GROUP_ID
+            or data.get("chat_id")!=callback.message.chat.id
+            or data.get("topic_id")!=topic_key(callback.message)
+            or data.get("post_db_id")!=callback_data.post_db_id
+            or data.get("prompt_id")!=callback.message.message_id):
+        await callback.answer("Старое подтверждение. Для отмены текущего ввода используйте /cancel.",show_alert=True)
+        return
     await state.clear()
     await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer("Отменено")
@@ -148,7 +156,9 @@ async def handle_custom_time_input(
     text = (message.text or "").strip()
     data = await state.get_data()
     post_db_id = data.get("post_db_id")
-    if data.get("chat_id")!=message.chat.id or data.get("topic_id")!=topic_key(message):
+    if (message.chat.id!=config.GROUP_ID or data.get("chat_id")!=message.chat.id
+            or data.get("topic_id")!=topic_key(message) or not data.get("prompt_id")
+            or getattr(message.reply_to_message,"message_id",None)!=data["prompt_id"]):
         return
     tz = config.tz
     now = datetime.now(tz)

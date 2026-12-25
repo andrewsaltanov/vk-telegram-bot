@@ -34,16 +34,8 @@ BETWEEN_SENT_POSTS_DELAY = 2
 BETWEEN_DELETION_CHECKS_DELAY = 1
 BETWEEN_JOB_CANCELS_DELAY = 0.1
 
-# Cap on post_exists() calls per _check_deletions() invocation. A community with
-# a large deletion backlog (e.g. after fixing a detection bug) can otherwise stall
-# an entire poll cycle for tens of minutes, delaying new-post detection for every
-# community. Excess candidates are simply picked up again on the next poll cycle.
-# BETWEEN_DELETION_CHECKS_DELAY already paces the actual VK API call rate, so
-# raising this cap only affects how much of a large backlog drains per cycle,
-# not how fast individual calls fire. Kept low because each call also counts
-# against VK's Sept 2026 monthly quota (10,000 calls/month unverified) — a full
-# backlog drain at the old cap of 100 could burn a big chunk of the month's
-# budget in a single poll cycle.
+# One bounded wall.getById batch per community deletion cycle; the old
+# per-record design could consume more than the monthly VK quota by itself.
 MAX_DELETION_CHECKS_PER_CYCLE = 20
 
 # Consecutive poll failures (VK API/network errors, not "no new posts") for a
@@ -346,11 +338,16 @@ class VKPoller:
                 f"{deferred} candidate(s) deferred to next cycle"
             )
 
+        if not to_check:
+            return
+        # A successful but empty response means unavailable/unknown, not
+        # proof of deletion. Never delete moderator history on that evidence.
+        observed=await vk.fetch_lifecycle_sources(community["vk_id"],[s["vk_post_id"] for s in to_check])
         for stored in to_check:
-            exists = await vk.post_exists(community["vk_id"], stored["vk_post_id"])
-            if not exists:
+            status,_=observed.get(stored["vk_post_id"],("unknown",None))
+            if status=="deleted":
                 await self._handle_deleted(stored)
-            await asyncio.sleep(BETWEEN_DELETION_CHECKS_DELAY)
+        await asyncio.sleep(BETWEEN_DELETION_CHECKS_DELAY)
 
     # ── Send single post ──────────────────────────────────────────────────────
 

@@ -85,9 +85,76 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             same=cb()
             await moderator.moderate_post(same,ModerationCallback(post_db_id=8,action="reject"),db,cfg(),bot)
             db.set_moderation.assert_not_awaited()
-            self.assertIn("mod:8:reject_duplicate",markup(same.message))
-            await moderator.moderate_post(same,ModerationCallback(post_db_id=8,action="reject_duplicate"),db,cfg(),bot)
-        db.set_moderation.assert_awaited_once_with(8,"reject",42,defer_until=None,reason="Дубликат / повтор")
+            packed=next(x for x in markup(same.message) if x.endswith("_duplicate"))
+            confirm=ModerationCallback.unpack(packed)
+            config=cfg()
+            config.ADMIN_IDS=[42,43]
+            await moderator.moderate_post(cb(uid=43),confirm,db,config,bot)
+            db.set_moderation.assert_not_awaited()
+            await moderator.moderate_post(same,confirm,db,config,bot)
+            await moderator.moderate_post(same,confirm,db,config,bot)
+        db.set_moderation.assert_awaited_once_with(8,"reject",42,defer_until=None,reason="Дубликат / повтор",
+                                                  expected_moderation_status="pending",expected_moderated_at=None)
+
+    async def test_operational_commands_never_read_or_mutate_other_group(self):
+        from handlers import admin
+        other=msg(chat=-1005555555555,topic=101)
+        db=SimpleNamespace(get_communities=AsyncMock(),get_all_pending_with_community=AsyncMock(),
+                           get_community_by_topic_id=AsyncMock(),set_notifications_muted=AsyncMock())
+        await admin.cmd_status(other,db,cfg())
+        await admin.cmd_queue(other,db,cfg())
+        await admin.cmd_mute(other,db,cfg())
+        await admin.cmd_unmute(other,db,cfg())
+        db.get_communities.assert_not_awaited()
+        db.get_all_pending_with_community.assert_not_awaited()
+        db.get_community_by_topic_id.assert_not_awaited()
+        db.set_notifications_muted.assert_not_awaited()
+
+    async def test_empty_admin_list_and_missing_sender_fail_closed(self):
+        from filters import IsAdmin
+        from handlers.common import _require_admin
+        config=cfg();config.ADMIN_IDS=[]
+        self.assertFalse(await IsAdmin()(msg(),config))
+        self.assertFalse(await _require_admin(cb(),config))
+        message=msg();message.from_user=None
+        self.assertFalse(await IsAdmin()(message,cfg()))
+
+    async def test_bootstrap_state_disallows_old_callback_even_without_env(self):
+        from handlers.editor import _load_authorized_post
+        db=SimpleNamespace(bootstrap_mutation_allowed=AsyncMock(return_value=False),get_post_by_id=AsyncMock())
+        same=cb()
+        self.assertIsNone(await _load_authorized_post(same,db,cfg(),1))
+        db.get_post_by_id.assert_not_awaited()
+
+    async def test_concurrent_draft_reply_passes_captured_snapshot_and_rejects_stale(self):
+        from handlers import editor
+        state=SimpleNamespace(get_data=AsyncMock(return_value={"post_db_id":8,"topic_id":101,"prompt_id":99,
+                               "expected_override_text":"Версия до правки"}),clear=AsyncMock())
+        message=msg(topic=101);message.text="Новая версия";message.reply_to_message=SimpleNamespace(message_id=99)
+        db=SimpleNamespace(set_post_draft_text=AsyncMock(return_value=False),get_post_by_id=AsyncMock())
+        await editor.save_draft(message,state,db,cfg())
+        db.set_post_draft_text.assert_awaited_once_with(8,"Новая версия",moderator_id=42,
+                                                       expected_override_text="Версия до правки")
+        db.get_post_by_id.assert_not_awaited()
+        self.assertIn("черновик изменился",replies(message))
+
+    async def test_custom_time_only_reply_to_current_prompt_can_schedule(self):
+        from handlers import schedule
+        from callbacks import ScheduleCallback
+        state=SimpleNamespace(get_data=AsyncMock(return_value={"post_db_id":8,"chat_id":GROUP,
+                             "topic_id":101,"prompt_id":99}),clear=AsyncMock())
+        message=msg(topic=101);message.text="20:00";message.reply_to_message=None
+        with patch.object(schedule,"_do_schedule",new=AsyncMock()) as apply:
+            await schedule.handle_custom_time_input(message,state,object(),object(),cfg(),object())
+            apply.assert_not_awaited()
+            message.reply_to_message=SimpleNamespace(message_id=98)
+            await schedule.handle_custom_time_input(message,state,object(),object(),cfg(),object())
+            apply.assert_not_awaited()
+            message.reply_to_message=SimpleNamespace(message_id=99)
+            await schedule.handle_custom_time_input(message,state,object(),object(),cfg(),object())
+            apply.assert_awaited_once()
+            self.assertEqual(apply.await_args.args[3],8)
+        state.clear.assert_awaited_once()
 
     async def test_old_delete_button_does_not_delete_directly(self):
         db=SimpleNamespace(get_scheduled_post_record=AsyncMock(return_value={"id":9,"channel_id":CHANNEL,"channel_message_id":15,"channel_message_ids":"[15]"}),

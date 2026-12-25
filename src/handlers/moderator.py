@@ -29,7 +29,7 @@ from schedule_board import (
 )
 from tg_utils import safe_call
 from ux_utils import channel_policy, effective_post_content, format_policy, parse_policy
-from .common import _require_admin
+from .common import _require_admin, _bootstrap_action_allowed
 from .editor import _load_authorized_post, _post_link
 
 logger = logging.getLogger(__name__)
@@ -45,6 +45,7 @@ MOD_LABEL = {
 }
 _plans: dict[str, dict] = {}
 _selected: dict[tuple[int,int], dict] = {}
+_reject_checks: dict[str,dict] = {}
 
 
 class PolicyStates(StatesGroup):
@@ -104,6 +105,9 @@ def _drop_expired():
     for token in list(_plans):
         if _plans[token]["expires_at"] <= now:
             _plans.pop(token,None)
+    for token in list(_reject_checks):
+        if _reject_checks[token]["expires_at"]<=now:
+            _reject_checks.pop(token,None)
     for key in list(_selected):
         if _selected[key]["expires_at"] <= now:
             _selected.pop(key,None)
@@ -240,7 +244,9 @@ async def confirm_plan(callback: CallbackQuery,callback_data: PlanCallback,db: D
         await callback.answer("Неизвестное действие.",show_alert=True)
         return
     # Prevent double taps and concurrent reuse; DB revalidates the snapshot.
-    _plans.pop(callback_data.token,None)
+    if _plans.pop(callback_data.token,None) is not item:
+        await callback.answer("Подтверждение уже обработано. Откройте свежий план.",show_alert=True)
+        return
     if callback_data.action=="cancel":
         await callback.answer("Отменено; очередь не изменена.")
         await safe_call(callback.message.edit_reply_markup(reply_markup=None),logger,"Remove cancelled plan buttons")
@@ -292,6 +298,8 @@ async def _get_queue_record(callback,db,config,record_id):
         return None,None
     if not safe_callback_record_id(config,record_id):
         await callback.answer("Старая кнопка очереди недействительна. Откройте свежую очередь.",show_alert=True)
+        return None,None
+    if not await _bootstrap_action_allowed(db,record_id,callback):
         return None,None
     record=await db.get_scheduled_post_record(record_id)
     if not record:
@@ -411,21 +419,49 @@ async def moderate_post(callback: CallbackQuery,callback_data: ModerationCallbac
         return
     if action=="reject":
         await callback.answer()
+        _drop_expired()
+        if len(_reject_checks)>=256:
+            await context_reply(callback.message,"Слишком много открытых подтверждений. Попробуйте позже.")
+            return
+        token=secrets.token_hex(8)
+        _reject_checks[token]={"post_id":post["id"],"user_id":callback.from_user.id,
+            "chat_id":callback.message.chat.id,"topic_id":topic_key(callback.message),
+            "expected_moderation_status":post.get("moderation_status") or "pending",
+            "expected_moderated_at":post.get("moderated_at"),"expires_at":wall_time.time()+300}
         kb=InlineKeyboardBuilder()
         for code,label in REJECT_REASONS.items():
-            kb.row(_button(label,ModerationCallback(post_db_id=post["id"],action="reject_"+code)))
-        kb.row(_button("Отмена",ModerationCallback(post_db_id=post["id"],action="open")))
-        await context_reply(callback.message,"Почему отклоняем объявление? Причина сохранится в журнале. Оригинал VK не удаляется.",
+            kb.row(_button(label,ModerationCallback(post_db_id=post["id"],action="r"+token+"_"+code)))
+        kb.row(_button("Отмена",ModerationCallback(post_db_id=post["id"],action="r"+token+"_cancel")))
+        await context_reply(callback.message,"Почему отклоняем объявление? Причина сохранится в журнале. Оригинал VK не удаляется. Выбор действует 5 минут.",
                             reply_markup=kb.as_markup())
         return
-    reason=REJECT_REASONS.get(action[7:]) if action.startswith("reject_") else None
+    reason=None
+    expectation={}
+    if action.startswith("r") and "_" in action and action!="restore":
+        _drop_expired()
+        prefix,code=action.split("_",1)
+        item=_reject_checks.get(prefix[1:])
+        if (not item or item["post_id"]!=post["id"] or item["user_id"]!=callback.from_user.id
+                or item["chat_id"]!=callback.message.chat.id or item["topic_id"]!=topic_key(callback.message)):
+            await callback.answer("Подтверждение устарело или принадлежит другому администратору. Откройте объявление заново.",show_alert=True)
+            return
+        if code=="cancel":
+            _reject_checks.pop(prefix[1:],None)
+            await callback.answer("Отменено.")
+            return
+        reason=REJECT_REASONS.get(code)
+        if not reason:
+            await callback.answer("Неизвестная причина.",show_alert=True)
+            return
+        _reject_checks.pop(prefix[1:],None)
+        expectation={k:item[k] for k in ("expected_moderation_status","expected_moderated_at")}
     status="reject" if reason else {"skip":"skip","defer":"defer","restore":"pending"}.get(action)
     if not status:
         await callback.answer("Неизвестное действие.",show_alert=True)
         return
     until=int(wall_time.time()+3600) if status=="defer" else None
-    if not await db.set_moderation(post["id"],status,callback.from_user.id,defer_until=until,**({"reason":reason} if reason else {})):
-        await callback.answer("У объявления активная или завершённая публикация; изменение статуса недоступно.",show_alert=True)
+    if not await db.set_moderation(post["id"],status,callback.from_user.id,defer_until=until,**({"reason":reason,**expectation} if reason else {})):
+        await callback.answer("Состояние объявления изменилось или публикация уже активна; откройте объявление заново.",show_alert=True)
         return
     markup=get_schedule_keyboard(post["id"]) if status=="pending" else get_moderation_badge(post["id"],status)
     if post.get("tg_message_id"):

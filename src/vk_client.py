@@ -187,7 +187,9 @@ class VKClient:
         items = result if isinstance(result, list) else result.get("items", [])
         if not items:
             return {}  # {} signals deleted
-        post = items[0]
+        post = next((p for p in items if isinstance(p,dict) and p.get('owner_id')==-abs(community_id) and p.get('id')==post_id),None)
+        if post is None:
+            return None  # unexpected source identity; never apply its content
         # See post_exists() — VK can return a non-empty "deleted" stub with
         # placeholder text instead of an empty item list.
         if post.get("is_deleted"):

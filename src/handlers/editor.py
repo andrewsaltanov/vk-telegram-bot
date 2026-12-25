@@ -25,7 +25,7 @@ from post_sender import send_channel_preview, build_continuation_messages, _tele
 from quality_review import analyze_post_quality
 from ux_utils import effective_post_content, channel_policy, format_policy, policy_free_slots
 
-from .common import _require_admin
+from .common import _require_admin, _bootstrap_action_allowed
 from schedule_board import refresh_schedule_board
 from tg_utils import safe_call
 
@@ -47,6 +47,8 @@ async def _load_authorized_post(
         return None
     if not safe_callback_record_id(config,post_id):
         await callback.answer("Старая кнопка недействительна после восстановления базы. Используйте /bootstrap для сверки.",show_alert=True)
+        return None
+    if not await _bootstrap_action_allowed(db,post_id,callback):
         return None
     post = await db.get_post_by_id(post_id)
     if not post or post.get("source_deleted"):
@@ -316,6 +318,7 @@ async def edit_draft(
         "post_db_id": post["id"],
         "topic_id": topic_key(callback.message),
         "prompt_id": prompt.message_id,
+        "expected_override_text":post.get("override_text"),
     })
 
 
@@ -345,9 +348,10 @@ async def save_draft(
         await context_reply(message,"❌ Нужен непустой текст длиной до 4096 символов.")
         return
     post_id = data.get("post_db_id")
-    if not await db.set_post_draft_text(post_id,text,moderator_id=message.from_user.id):
+    expected={"expected_override_text":data["expected_override_text"]} if "expected_override_text" in data else {}
+    if not await db.set_post_draft_text(post_id,text,moderator_id=message.from_user.id,**expected):
         await state.clear()
-        await context_reply(message,"❌ Пост удалён, отправляется или требует ручной проверки. Правка сейчас недоступна.")
+        await context_reply(message,"❌ Пост или черновик изменился, отправляется или требует ручной проверки. Правка сейчас недоступна. Откройте свежий предпросмотр.")
         return
     await state.clear()
     await context_reply(message,"✅ Черновик сохранён. Оригинал VK не изменился.")
@@ -364,7 +368,8 @@ async def reset_draft(
     post = await _load_authorized_post(callback, db, config, callback_data.post_db_id)
     if post is None:
         return
-    if not await db.set_post_draft_text(post["id"],None,moderator_id=callback.from_user.id):
+    if not await db.set_post_draft_text(post["id"],None,moderator_id=callback.from_user.id,
+                                        expected_override_text=post.get("override_text")):
         await callback.answer("Пост отправляется или требует ручной проверки.", show_alert=True)
         return
     await callback.answer("Оригинальный текст восстановлен.")

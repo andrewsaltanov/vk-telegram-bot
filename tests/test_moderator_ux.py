@@ -1,5 +1,6 @@
 """Offline regression tests for moderator UI and exact plan confirmation."""
 import unittest
+import asyncio
 import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -115,6 +116,30 @@ class ModeratorTests(unittest.IsolatedAsyncioTestCase):
             sync.assert_awaited_once()
             await moderator.confirm_plan(owner,action,db,config(),object(),object())
             mock_apply.assert_awaited_once()
+
+    async def test_concurrent_confirmation_claims_plan_once(self):
+        db=db_fake(); now=int(time.time())
+        plan={"action":"urgent","expires_at":now+120,"changes":[{"post_id":1,"new_time":now+60}]}
+        with patch("scheduler_plans.preview_plan",new=AsyncMock(return_value=plan)), \
+             patch("scheduler_plans.apply_plan",new=AsyncMock(return_value=[{"post_id":1}])) as apply, \
+             patch("scheduler_plans.sync_plan_ui",new=AsyncMock()):
+            await moderator._send_plan_preview(msg(),db,config(),COMMUNITY,42,"urgent",post_ids=[1])
+            token=next(iter(moderator._plans))
+            data=PlanCallback(token=token,action="apply")
+            barrier=asyncio.Event()
+            entered=0
+            async def concurrent_lookup(*args):
+                nonlocal entered
+                entered+=1
+                if entered==2:
+                    barrier.set()
+                await barrier.wait()
+                return COMMUNITY
+            db.get_community_by_topic_id.side_effect=concurrent_lookup
+            await asyncio.wait_for(asyncio.gather(
+                moderator.confirm_plan(cb(),data,db,config(),object(),object()),
+                moderator.confirm_plan(cb(),data,db,config(),object(),object())),timeout=2)
+            apply.assert_awaited_once()
 
     async def test_cancel_plan_never_applies(self):
         db=db_fake(); now=int(time.time())

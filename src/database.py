@@ -8,6 +8,7 @@ logger = logging.getLogger(__name__)
 
 # Default "nearby schedule" conflict window for get_pending_for_channel_near_time (±30 min).
 DEFAULT_CONFLICT_WINDOW_SECONDS = 1800
+_UNSET = object()
 
 
 class ScheduleConflict(ValueError):
@@ -758,7 +759,7 @@ class Database:
             (json.dumps(ids),ids[0] if ids else None,record_id),
         )
 
-    async def set_post_draft_text(self, post_id: int, text: str | None,moderator_id=None) -> bool:
+    async def set_post_draft_text(self, post_id: int, text: str | None,moderator_id=None,*,expected_override_text=_UNSET) -> bool:
         if not await self.bootstrap_mutation_allowed(post_id):
             return False
         # Keep a scheduled draft and its pending delivery payload in the same
@@ -766,9 +767,11 @@ class Database:
         async with aiosqlite.connect(self.db_path,timeout=10) as conn:
             conn.row_factory=aiosqlite.Row
             await conn.execute("BEGIN IMMEDIATE")
-            async with conn.execute("SELECT content_json,source_deleted,moderation_status FROM posts WHERE id=?",(post_id,)) as cur:
+            async with conn.execute("SELECT content_json,source_deleted,moderation_status,override_text FROM posts WHERE id=?",(post_id,)) as cur:
                 p=await cur.fetchone()
             if not p or p["source_deleted"]:
+                return False
+            if expected_override_text is not _UNSET and p['override_text']!=expected_override_text:
                 return False
             async with conn.execute("SELECT id,status,content_json FROM scheduled_channel_posts WHERE post_id=? AND status IN ('pending','processing','sending','uncertain')",(post_id,)) as cur:
                 records=await cur.fetchall()
@@ -793,6 +796,8 @@ class Database:
 
     async def replace_pending_schedule(self, post_id: int, channel_id: int, content_json: str,
                                        is_suggested: bool, schedule_time: int):
+        if not await self.bootstrap_mutation_allowed(post_id):
+            raise ScheduleConflict("Архивная запись недоступна для планирования.")
         # Separate connection owns transaction: no unrelated coroutine can
         # commit another's transaction through the shared aiosqlite connection.
         async with aiosqlite.connect(self.db_path, timeout=10) as conn:
@@ -850,6 +855,10 @@ class Database:
         async with self._conn.execute(sql,(limit,offset)) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
+    @staticmethod
+    def _valid_reconcile_ids(ids):
+        return isinstance(ids,list) and 1<=len(ids)<=100 and all(type(x) is int and x>0 for x in ids) and len(ids)==len(set(ids))
+
     async def reconcile_post_delivery(self, post_id: int, action: str, msg_ids=None) -> bool:
         if not await self.bootstrap_mutation_allowed(post_id):
             return False
@@ -857,10 +866,19 @@ class Database:
             return await self._change(
                 "UPDATE posts SET delivery_status='pending',delivery_attempts=0,next_attempt_at=0,tg_message_ids='[]',tg_message_id=NULL WHERE id=? AND source_deleted=0 AND delivery_status IN ('uncertain','failed')",
                 (post_id,))
-        if action=="sent" and msg_ids:
-            return await self._change(
-                "UPDATE posts SET delivery_status='sent',tg_message_ids=?,tg_message_id=? WHERE id=? AND delivery_status='uncertain'",
-                (json.dumps(msg_ids),msg_ids[0],post_id))
+        if action=="sent" and self._valid_reconcile_ids(msg_ids):
+            async with aiosqlite.connect(self.db_path,timeout=10) as conn:
+                conn.row_factory=aiosqlite.Row
+                await conn.execute('BEGIN IMMEDIATE')
+                async with conn.execute("SELECT * FROM posts WHERE id=? AND delivery_status='uncertain' AND source_deleted=0",(post_id,)) as cur:
+                    row=await cur.fetchone()
+                if not row or not set(message_ids(dict(row),'tg_message_ids','tg_message_id')).issubset(msg_ids):
+                    return False
+                if not await self._bootstrap_ids_available(conn,msg_ids,row['community_id'],row['post_type'],row['vk_post_id']):
+                    return False
+                await conn.execute("UPDATE posts SET delivery_status='sent',tg_message_ids=?,tg_message_id=? WHERE id=?",(json.dumps(msg_ids),msg_ids[0],post_id))
+                await conn.commit()
+                return True
         return False
 
     async def reconcile_scheduled_delivery(self, record_id: int, action: str, msg_ids=None, moderator_id=None) -> bool:
@@ -868,16 +886,31 @@ class Database:
             return False
         if action=="retry":
             return await self._retry_schedule(record_id,moderator_id,allow_uncertain=True)
-        if action not in ("sent","cancel") or (action=="sent" and not msg_ids):
+        if action not in ("sent","cancel") or (action=="sent" and not self._valid_reconcile_ids(msg_ids)):
             return False
         async with aiosqlite.connect(self.db_path,timeout=10) as conn:
             conn.row_factory=aiosqlite.Row
             await conn.execute("BEGIN IMMEDIATE")
-            async with conn.execute("SELECT post_id,status FROM scheduled_channel_posts WHERE id=?",(record_id,)) as cur:
+            async with conn.execute("SELECT * FROM scheduled_channel_posts WHERE id=?",(record_id,)) as cur:
                 row=await cur.fetchone()
             if not row or row["status"] not in (("uncertain",) if action=="sent" else ("failed","uncertain")):
                 return False
             if action=="sent":
+                if not set(message_ids(dict(row),'channel_message_ids','channel_message_id')).issubset(msg_ids):
+                    return False
+                for mid in msg_ids:
+                    async with conn.execute("""SELECT 1 FROM scheduled_channel_posts s WHERE s.channel_id=? AND s.id<>?
+                        AND (s.channel_message_id=? OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(s.channel_message_ids) THEN s.channel_message_ids ELSE '[]' END) j WHERE j.value=?)) LIMIT 1""",(row['channel_id'],record_id,mid,mid)) as cur:
+                        if await cur.fetchone():
+                            return False
+                # Also reject an independently tracked album report companion.
+                async with conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subscriber_publications'") as cur:
+                    has_subscriber_table=await cur.fetchone()
+                if has_subscriber_table:
+                    for mid in msg_ids:
+                        async with conn.execute('SELECT 1 FROM subscriber_publications WHERE channel_id=? AND companion_id=? LIMIT 1',(row['channel_id'],mid)) as cur:
+                            if await cur.fetchone():
+                                return False
                 await conn.execute("UPDATE scheduled_channel_posts SET status='sent',sent_at=strftime('%s','now'),channel_message_ids=?,channel_message_id=? WHERE id=?",
                                    (json.dumps(msg_ids),msg_ids[0],record_id))
             else:
@@ -1002,7 +1035,7 @@ class Database:
             (post_id,moderator_id,event,old_status,new_status,json.dumps(details,ensure_ascii=False) if details is not None else None),
         )
 
-    async def set_moderation(self,post_id: int,status: str,moderator_id: int,defer_until=None,reason=None) -> bool:
+    async def set_moderation(self,post_id: int,status: str,moderator_id: int,defer_until=None,reason=None,*,expected_moderation_status=_UNSET,expected_moderated_at=_UNSET) -> bool:
         if not await self.bootstrap_mutation_allowed(post_id):
             return False
         if status not in ("pending","approved","skip","defer","reject") or not moderator_id:
@@ -1022,13 +1055,17 @@ class Database:
             conn.row_factory=aiosqlite.Row
             await conn.execute("BEGIN IMMEDIATE")
             async with conn.execute(
-                """SELECT moderation_status FROM posts WHERE id=? AND source_deleted=0 AND delivery_status='sent'
+                """SELECT moderation_status,moderated_at FROM posts WHERE id=? AND source_deleted=0 AND delivery_status='sent'
                    AND moderation_status<>'sent' AND NOT EXISTS(
                        SELECT 1 FROM scheduled_channel_posts WHERE post_id=posts.id AND status IN ('pending','processing','sending','uncertain','sent'))""",
                 (post_id,),
             ) as cur:
                 p=await cur.fetchone()
             if not p:
+                return False
+            if expected_moderation_status is not _UNSET and p['moderation_status']!=expected_moderation_status:
+                return False
+            if expected_moderated_at is not _UNSET and p['moderated_at']!=expected_moderated_at:
                 return False
             await conn.execute("UPDATE posts SET moderation_status=?,moderation_until=?,moderator_id=?,moderated_at=strftime('%s','now') WHERE id=?",
                                (status,defer_until,moderator_id,post_id))
@@ -1666,6 +1703,8 @@ class Database:
                            and not (action=="present" and row["bootstrap_resolution"]=="present_unlinked")):
                 return False
             if expected_snapshot is not None and any(row[k]!=expected_snapshot.get(k) for k in ("delivery_status","bootstrap_resolved_at","bootstrap_resolution")):
+                return False
+            if expected_snapshot is not None and any(k in expected_snapshot and row[k]!=expected_snapshot[k] for k in ('source_date','content_json')):
                 return False
             if row["bootstrap_resolution"]=="before_cutoff" and action in ("send","restore"):
                 return False

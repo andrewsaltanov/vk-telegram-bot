@@ -297,7 +297,7 @@ async def _confirm_card(message,row,community,config,user_id,action,msg_ids=None
     _confirmations[token]={"post_id":row["id"],"user_id":user_id,"group_id":config.GROUP_ID,
                            "topic_key":topic_key(message),"action":action,"ids":msg_ids,
                            "expires":time.time()+TTL,
-                           "expected":{key:row.get(key) for key in ("delivery_status","bootstrap_resolution","bootstrap_resolved_at","source_date","tg_topic_id")}}
+                           "expected":{key:row.get(key) for key in ("delivery_status","bootstrap_resolution","bootstrap_resolved_at","source_date","tg_topic_id","content_json")}}
     lines=_detail_header(row,community,config)
     if action=="present":
         lines.append("Подтвердите: найденное объявление точно совпадает с VK записью в указанном топике.")
@@ -426,7 +426,7 @@ async def bootstrap_confirm(callback: CallbackQuery,callback_data: BootstrapConf
     result=await db.resolve_bootstrap_candidate(
         row["id"],action,callback.from_user.id,msg_ids=item["ids"],
         defer_until=int(time.time()+3600) if action=="defer" else None,
-        expected_snapshot={key:item["expected"][key] for key in ("delivery_status","bootstrap_resolution","bootstrap_resolved_at")},
+        expected_snapshot={key:item["expected"][key] for key in ("delivery_status","bootstrap_resolution","bootstrap_resolved_at","source_date","content_json")},
     )
     if not result:
         await callback.answer("Состояние изменилось. Ничего не отправлено повторно.",show_alert=True)

@@ -34,7 +34,7 @@ LIFE_KIND = {
     "price_changed": "Изменилась цена", "text_changed": "Изменился текст",
     "changed": "Изменился источник", "source_changed": "Изменился источник",
 }
-ACTIONS = {"acknowledge": "Проверено, без изменений", "unavailable": "Отметить недоступным (в боте)",
+ACTIONS = {"acknowledge": "Проверено, без изменений", "unavailable": "Отметить неактуальным (в канале, если безопасно)",
            "remove": "Удалить публикацию Telegram", "update": "Обновить публикацию Telegram"}
 
 
@@ -313,7 +313,7 @@ async def review_action(callback: CallbackQuery,callback_data: ReviewHubCallback
             kb.row(button("Да, подтвердить",section,"do_"+selected,rid),
                    button("Отмена",section,"open",rid))
             await context_reply(m,f"Подтвердите действие для #{rid}: {allowed[selected]}. "+
-                                ("Действие может изменить публичную публикацию Telegram." if section=="lifecycle" and selected in ("remove","update") else "Изменение фиксируется в журнале."),
+                                ("Метка появится на проверенной кнопке объявления, если это безопасно; иначе запись только во внутреннем журнале. Авторский текст не меняется." if section=="lifecycle" and selected=="unavailable" else "Действие может изменить публичную публикацию Telegram." if section=="lifecycle" and selected in ("remove","update") else "Изменение фиксируется в журнале."),
                                 reply_markup=kb.as_markup())
         elif action.startswith("do_") and section in ("lifecycle","reports"):
             selected=action[3:]

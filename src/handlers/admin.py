@@ -85,6 +85,8 @@ async def _reply_blocks(message: Message, blocks: list[str]):
 
 @router.message(Command("status"), IsAdmin())
 async def cmd_status(message: Message, db: Database, config: Config):
+    if message.chat.id != config.GROUP_ID:
+        return
     communities = await db.get_communities()
     if not communities:
         await context_reply(message,"Сообщества не настроены.")
@@ -149,6 +151,8 @@ async def cmd_status(message: Message, db: Database, config: Config):
 
 @router.message(Command("queue"), IsAdmin())
 async def cmd_queue(message: Message, db: Database, config: Config):
+    if message.chat.id != config.GROUP_ID:
+        return
     records = await db.get_all_pending_with_community()
     if not records:
         await context_reply(message,"📅 Запланированных публикаций нет.")
@@ -307,20 +311,22 @@ async def cmd_resolve(message: Message, db: Database, config: Config):
 
 
 @router.message(Command("mute"), IsAdmin())
-async def cmd_mute(message: Message, db: Database):
-    await _set_mute(message, db, muted=True)
+async def cmd_mute(message: Message, db: Database, config: Config):
+    await _set_mute(message, db, config, muted=True)
 
 
 @router.message(Command("unmute"), IsAdmin())
-async def cmd_unmute(message: Message, db: Database):
-    await _set_mute(message, db, muted=False)
+async def cmd_unmute(message: Message, db: Database, config: Config):
+    await _set_mute(message, db, config, muted=False)
 
 
-async def _set_mute(message: Message, db: Database, muted: bool):
+async def _set_mute(message: Message, db: Database, config: Config, muted: bool):
+    if message.chat.id!=config.GROUP_ID:
+        return
     topic_id = message.message_thread_id
     action = "отключены" if muted else "включены"
 
-    if topic_id:
+    if topic_id not in (None,1):
         community = await db.get_community_by_topic_id(topic_id)
         if community:
             await db.set_notifications_muted(community["vk_id"], muted)

@@ -8,8 +8,8 @@ from config import Config
 class IsAdmin(BaseFilter):
     """Allows the update only for configured admins.
 
-    Empty ADMIN_IDS means the bot is unrestricted — everyone passes.
+    A missing admin configuration or sender is denied, never unrestricted.
     """
 
     async def __call__(self, message: Message, config: Config) -> bool:
-        return not config.ADMIN_IDS or message.from_user.id in config.ADMIN_IDS
+        return bool(message.from_user and message.from_user.id in config.ADMIN_IDS)

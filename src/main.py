@@ -7,13 +7,14 @@ from datetime import datetime
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
 
 import schedule_board
 import channel_comments
 from scheduler_plans import moderation_maintenance_loop
 from schedule_policy import validate_policy,defaults
 from healthcheck import heartbeat
+from instance_lock import exclusive_bot_instance
 from config import load_config
 from database import Database
 from handlers import router
@@ -73,10 +74,11 @@ async def main():
     except TopicBindingError as exc:
         logger.error("Migration preflight failed: %s",exc)
         raise
-    db_dir = os.path.dirname(config.DB_PATH)
-    if db_dir:
-        os.makedirs(db_dir, exist_ok=True)
+    with exclusive_bot_instance(config.DB_PATH):
+        await _run_locked(config)
 
+
+async def _run_locked(config):
     # Database
     db = Database(config.DB_PATH)
     await db.connect()
@@ -86,7 +88,7 @@ async def main():
         token=config.BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
-    dp = Dispatcher(storage=MemoryStorage())
+    dp = Dispatcher(storage=MemoryStorage(),events_isolation=SimpleEventIsolation())
     dp.include_router(router)
 
     # APScheduler — persistent via DB, in-memory at runtime
