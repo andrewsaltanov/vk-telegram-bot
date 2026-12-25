@@ -301,6 +301,19 @@ def _rendered_units(html_text: str) -> int:
     return _telegram_units(html.unescape(re.sub(r"<[^>]+>", "", html_text)))
 
 
+async def _confirmed_no_discussion(bot,channel_id):
+    """Only a successful, exact channel metadata response may select fallback."""
+    if not channel_id:
+        return False
+    try:
+        chat=await asyncio.wait_for(bot.get_chat(channel_id),timeout=10)
+        return (getattr(chat,"id",None)==channel_id and getattr(chat,"type",None)=="channel"
+                and hasattr(chat,"linked_chat_id") and chat.linked_chat_id is None)
+    except Exception as exc:
+        logger.warning("Discussion metadata unavailable for channel %s (%s); retaining confirmed-comment policy",channel_id,type(exc).__name__)
+        return False
+
+
 async def _send_publication(
     bot: Bot,
     chat_id: int,
@@ -309,6 +322,7 @@ async def _send_publication(
     *,
     message_thread_id: int | None = None,
     report_keyboard=None, subscriber_layout: dict | None = None, preview: bool = False,
+    target_channel_id: int | None = None,
 ) -> tuple[List[int], Optional[str], bool]:
     """Shared delivery path. Only the destination differs between real and preview.
 
@@ -329,6 +343,11 @@ async def _send_publication(
     # partially sent album. The same layout is used by both destinations.
     full_html, _ = build_channel_caption(content,999_999,is_suggested)
     body, body_remainder = build_channel_caption(content,MAX_TEXT,is_suggested)
+    # Resolve layout before any message is sent. Unknown metadata keeps the
+    # durable linked-discussion path; only verified absence permits channel replies.
+    no_discussion=bool(body_remainder and await _confirmed_no_discussion(bot,target_channel_id))
+    if no_discussion:
+        body,body_remainder=_split_caption(content,MAX_TEXT,is_suggested,note="💬 Продолжение описания — в следующих сообщениях")
     fits_as_caption = _rendered_units(full_html) <= MAX_CAPTION
     caption = full_html if fits_as_caption else None
     continuation = None
@@ -376,7 +395,14 @@ async def _send_publication(
             message_ids.append(msg.message_id)
             if report_keyboard and subscriber_layout is not None and not preview:
                 subscriber_layout["report_anchor_id"]=msg.message_id
-            continuation=body_remainder
+            if body_remainder and no_discussion:
+                reply_anchor=album_anchor_id or msg.message_id
+                for chunk in build_continuation_messages(body_remainder):
+                    reply=await _retry(lambda:bot.send_message(**destination,text=chunk,parse_mode="HTML",
+                        disable_web_page_preview=True,reply_to_message_id=reply_anchor))
+                    message_ids.append(reply.message_id)
+            else:
+                continuation=body_remainder
         elif album_multiple and report_keyboard:
             if preview:
                 msg=await bot.send_message(**destination,text="Обратная связь по объявлению",
@@ -397,12 +423,12 @@ async def send_post_to_channel(
 ) -> tuple[List[int],Optional[str],bool]:
     """Production channel sender; scheduler contract unchanged."""
     return await _send_publication(bot,channel_id,content,is_suggested,
-        report_keyboard=report_keyboard,subscriber_layout=subscriber_layout)
+        report_keyboard=report_keyboard,subscriber_layout=subscriber_layout,target_channel_id=channel_id)
 
 
 async def send_channel_preview(
     bot: Bot,moderation_group_id: int,content: dict,is_suggested: bool=False,
-    *,message_thread_id: int | None=None,report_keyboard=None,
+    *,message_thread_id: int | None=None,report_keyboard=None,target_channel_id: int | None=None,
 ) -> tuple[List[int],Optional[str],bool]:
     """Render the identical channel payload in the configured moderation group.
 
@@ -412,5 +438,5 @@ async def send_channel_preview(
     """
     return await _send_publication(
         bot,moderation_group_id,content,is_suggested,message_thread_id=message_thread_id,
-        report_keyboard=report_keyboard,preview=True,
+        report_keyboard=report_keyboard,preview=True,target_channel_id=target_channel_id,
     )

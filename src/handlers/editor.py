@@ -194,12 +194,20 @@ async def _send_preview(message: Message, db: Database, config: Config, post: di
     edited=bool(content.get("editor_override")) or post.get("override_text") is not None
     photos=content.get("photos") or []
     report_markup=None
+    # Use the configured publication channel only for read-only layout discovery;
+    # all preview messages still go to the moderation forum.
+    lookup=getattr(config,"get_community_config",None)
+    configured=lookup(post["community_id"]) if lookup else None
+    channel_id=getattr(configured,"channel_id",None)
+    if not lookup and getattr(config,"SUBSCRIBER_CHANNEL_IDS",[]):
+        # Legacy/testing config adapters still derive the report preview target
+        # from the saved binding, as before.
+        community=await db.get_community(post["community_id"])
+        channel_id=community.get("channel_id") if community else None
+    if pending and pending[0].get("channel_id")!=channel_id:
+        channel_id=None
     if getattr(config,"SUBSCRIBER_CHANNEL_IDS",[]):
         from public_subscriber import preview_report_button, selected
-        channel_id=pending[0].get("channel_id") if pending else None
-        if not channel_id:
-            community=await db.get_community(post["community_id"])
-            channel_id=community.get("channel_id") if community else None
         if selected(config,channel_id,"REPORTS"):
             report_markup=preview_report_button()
     try:
@@ -239,6 +247,7 @@ async def _send_preview(message: Message, db: Database, config: Config, post: di
             transport,config.GROUP_ID,content,is_suggested,
             message_thread_id=getattr(message,"message_thread_id",None),
             **({"report_keyboard":report_markup} if report_markup else {}),
+            **({"target_channel_id":channel_id} if channel_id else {}),
         )
         if not ids:
             raise RuntimeError("No preview messages")
