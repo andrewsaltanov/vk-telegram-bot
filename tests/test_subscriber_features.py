@@ -89,6 +89,15 @@ class SubscriberTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await get_report_button(self.db,1))
         self.assertIsNone(await find_report_publication(self.db,self.config,token))
 
+    async def test_navigation_disabled_never_posts_or_pins(self):
+        self.config.SUBSCRIBER_NAVIGATION_ENABLED=False
+        await maintain_navigation(self.bot,self.db,self.config)
+        await init_subscriber_features(self.db)
+        await maintain_navigation(self.bot,self.db,self.config)
+        self.bot.send_message.assert_not_awaited()
+        self.bot.pin_chat_message.assert_not_awaited()
+        self.bot.edit_message_text.assert_not_awaited()
+
     async def test_navigation_idempotent_restart(self):
         await validate_subscriber_features(self.bot,self.config)
         await maintain_navigation(self.bot,self.db,self.config)

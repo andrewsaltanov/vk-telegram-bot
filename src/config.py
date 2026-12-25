@@ -57,7 +57,7 @@ class Config:
     LIFECYCLE_INTERVAL_SECONDS: int = 21600
     LIFECYCLE_MAX_RECORDS: int = 10
     SUBSCRIBER_CHANNEL_IDS: list[int] = field(default_factory=list)
-    SUBSCRIBER_NAVIGATION_ENABLED: bool = True
+    SUBSCRIBER_NAVIGATION_ENABLED: bool = False
     SUBSCRIBER_REPORTS_ENABLED: bool = True
 
     def get_community_config(self, group_id: int) -> CommunityConfig | None:
@@ -146,6 +146,6 @@ def load_config() -> Config:
         LIFECYCLE_INTERVAL_SECONDS=max(3600,int(os.environ.get('LIFECYCLE_INTERVAL_SECONDS','21600'))),
         LIFECYCLE_MAX_RECORDS=max(1,min(30,int(os.environ.get('LIFECYCLE_MAX_RECORDS','10')))),
         SUBSCRIBER_CHANNEL_IDS=subscriber_ids,
-        SUBSCRIBER_NAVIGATION_ENABLED=os.environ.get('SUBSCRIBER_NAVIGATION_ENABLED','true').strip().lower() in ('true','1','yes'),
+        SUBSCRIBER_NAVIGATION_ENABLED=os.environ.get('SUBSCRIBER_NAVIGATION_ENABLED','false').strip().lower() in ('true','1','yes'),
         SUBSCRIBER_REPORTS_ENABLED=os.environ.get('SUBSCRIBER_REPORTS_ENABLED','true').strip().lower() in ('true','1','yes'),
     )
