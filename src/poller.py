@@ -15,11 +15,15 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 import channel_comments
 from config import Config
-from database import Database
+from database import Database, message_ids
 from keyboards import get_schedule_keyboard
 from post_sender import send_vk_post_to_topic
 from tg_utils import safe_call
 from vk_client import VKClient
+from tracked_send import TrackedSender, SAFE_REJECTION
+import runtime_status
+from moderation_quality_warning import warn_about_quality
+
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +69,9 @@ class VKPoller:
         self.config = config
         self.scheduler = scheduler
         self.running = False
+        self._delivery_lock = asyncio.Lock()
+        self._blocked_topics = set()
+        self._published_catchup_requested = set()
         # (community_id, post_type) -> consecutive VK API/network failures.
         # In-memory only (resets on restart) — this only paces admin alerts,
         # nothing depends on it surviving a restart.
@@ -114,20 +121,24 @@ class VKPoller:
                 )
             await asyncio.sleep(BETWEEN_COMMUNITIES_DELAY)
 
-        try:
-            await channel_comments.flush_stale_continuations(self.bot, self.db, self.config)
-        except Exception as e:
-            logger.error(f"Error flushing stale comment continuations: {e}", exc_info=True)
+
+    def request_published_catchup(self, group_id: int):
+        # A lost Long Poll cursor requests a bounded wall scan at the next
+        # normal polling tick (never overrides an explicitly paused poller).
+        self._published_catchup_requested.add(group_id)
 
     async def _poll_community(self, vk: VKClient, community: dict, check_published: bool):
         # "published" now arrives in real time via VK Bots Long Poll (see
         # long_poll.py) — this periodic check only runs occasionally, as a
         # deletion-detection safety net and catch-up for anything Long Poll missed.
-        if check_published and community.get("published_topic_id"):
+        group_id=community["vk_id"]
+        requested=group_id in self._published_catchup_requested
+        bootstrap_lane=await self.db.get_bootstrap_lane(group_id,"published")
+        if check_published or requested or (bootstrap_lane and bootstrap_lane["status"]=="scanning") or await self.db.get_catchup(group_id, "published"):
+            self._published_catchup_requested.discard(group_id)
             await self._poll_wall(vk, community, "published")
             await asyncio.sleep(BETWEEN_WALL_TYPES_DELAY)
-        if community.get("suggested_topic_id"):
-            await self._poll_wall(vk, community, "suggested")
+        await self._poll_wall(vk, community, "suggested")
 
     # ── Entry point for the Long Poll listener (long_poll.py) ────────────────
 
@@ -137,82 +148,121 @@ class VKPoller:
         if not community:
             logger.warning(f"Long Poll wall_post_new for unknown community {vk_id}, ignoring.")
             return
-        topic_id = community.get("published_topic_id")
-        if not topic_id:
-            return
         post_id = post.get("id")
-        if not isinstance(post_id, int):
-            logger.warning(f"wall_post_new for {vk_id} has no usable post id, ignoring: {post!r}")
+        if type(post_id) is not int or post_id<=0:
+            logger.warning("wall_post_new for %s has no usable post id", vk_id)
             return
-        # Send first, bump last_post_id only after it succeeds — otherwise a
-        # crash between the bump and the send would permanently skip this
-        # post: the safety-net poll's id > last_known_id filter would never
-        # re-offer it. _send_post is idempotent (dedups via save_post_get_id's
-        # UNIQUE constraint), so it's safe to call again on a safety-net retry.
-        await self._send_post(community, post, topic_id, "published")
-        last_known_id = community.get("last_post_id", 0)
-        if post_id > last_known_id:
-            await self.db.update_community_last_id(vk_id, "published", post_id)
+        # The Long Poll cursor is NOT the wall scan watermark. Updating a
+        # shared high-water mark with a single event can skip intervening posts.
+        await self._send_post(community, post, community.get("published_topic_id"), "published")
 
     # ── Wall polling ──────────────────────────────────────────────────────────
 
     async def _poll_wall(self, vk: VKClient, community: dict, post_type: str):
         community_id = community["vk_id"]
-        topic_id = (
-            community["published_topic_id"]
-            if post_type == "published"
-            else community["suggested_topic_id"]
-        )
-        last_id_key = "last_post_id" if post_type == "published" else "last_suggest_id"
-        last_known_id = community.get(last_id_key, 0)
-
-        if post_type == "published":
-            vk_posts = await vk.get_wall_posts(community_id, count=50)
-        else:
-            vk_posts = await vk.get_suggested_posts(community_id, count=50)
-
+        topic_id = community.get("published_topic_id" if post_type == "published" else "suggested_topic_id")
+        bootstrap=await self.db.get_bootstrap_state()
+        if bootstrap:
+            lane=await self.db.get_bootstrap_lane(community_id,post_type)
+            if lane and lane["status"]=="scanning":
+                return await self._bootstrap_scan(vk,community,post_type,topic_id,bootstrap,lane)
+        key = "last_post_id" if post_type == "published" else "last_suggest_id"
+        watermark = community.get(key) or 0
+        fetch = vk.get_wall_posts if post_type == "published" else vk.get_suggested_posts
         fail_key = (community_id, post_type)
-        if vk_posts is None:
-            await self._note_poll_failure(community, post_type, fail_key)
-            return
-        await self._note_poll_recovery(community, post_type, fail_key)
+        page_size, stride = 50, 40   # overlap pages to tolerate normal feed movement
+        state = await self.db.get_catchup(community_id, post_type) if watermark else None
+        offset = state["next_offset"] if state else 0
+        base = state["base_id"] if state else watermark
+        high = state["high_id"] if state else watermark
+        first_page = None
 
-        # Sort oldest → newest by publication date
-        vk_posts.sort(key=lambda p: p.get("date", p["id"]))
+        for _ in range(self.config.VK_CATCHUP_MAX_PAGES):
+            posts = await fetch(community_id, count=page_size, offset=offset)
+            if posts is None:
+                runtime_status.note(community_id, post_type, False)
+                await self._note_poll_failure(community, post_type, fail_key)
+                return
+            runtime_status.note(community_id, post_type, True)
+            await self._note_poll_recovery(community, post_type, fail_key)
+            posts = [p for p in posts if isinstance(p,dict) and type(p.get("id")) is int and p["id"]>0]
+            posts.sort(key=lambda p: (p["date"] if type(p.get("date")) is int else 0, p["id"]))
+            if offset == 0:
+                first_page = posts
+                high = max((p["id"] for p in posts), default=watermark)
+                high = max(high, watermark)
+            if watermark == 0:
+                # The deliberate initial limit does not flood the workgroup.
+                n = self.config.INITIAL_POSTS_COUNT if getattr(self.config,"ALLOW_INITIAL_BACKFILL",False) else 0
+                selected = posts if bootstrap else (posts[-n:] if n > 0 else [])
+                for post in selected:
+                    await self._send_post(community, post, topic_id, post_type)
+                if high:
+                    await self.db.update_community_last_id(community_id, post_type, high)
+                break
 
-        is_first_run = last_known_id == 0
+            for post in posts:
+                # After the date bootstrap, continue checking all fetched
+                # first-page records by source date so a late/out-of-order
+                # low VK id cannot bypass cutoff or be ignored.
+                if (bootstrap and offset==0) or base < post["id"] <= high:
+                    await self._send_post(community, post, topic_id, post_type)
 
-        if is_first_run:
-            n = self.config.INITIAL_POSTS_COUNT
-            posts_to_send = vk_posts[-n:] if n > 0 else []
+            # An old pinned item alone is not proof of reaching the boundary.
+            # Do one extra older page where necessary. Empty pages terminate.
+            if not posts or all(p["id"] <= base for p in posts):
+                await self.db.update_community_last_id(community_id, post_type, high)
+                await self.db.clear_catchup(community_id, post_type)
+                break
+            offset += stride
+            await self.db.save_catchup(community_id, post_type, base, high, offset)
+            await asyncio.sleep(BETWEEN_WALL_TYPES_DELAY)
         else:
-            posts_to_send = [p for p in vk_posts if p["id"] > last_known_id]
+            logger.info("Catch-up for %s/%s paused at offset %s (bounded API budget)", community_id, post_type, offset)
 
-        # Update last_post_id BEFORE sending so next poll sees new posts
-        # even if bot restarts or flood control delays the current batch
-        new_max_id = max((p["id"] for p in vk_posts), default=0)
-        if new_max_id > last_known_id:
-            await self.db.update_community_last_id(community_id, post_type, new_max_id)
-            community[last_id_key] = new_max_id
+        if first_page is not None:
+            await self._check_deletions(vk, community, post_type, {p["id"] for p in first_page})
 
-        # Send new posts — small delay, flood control handled by retry in post_sender
-        for post in posts_to_send:
-            try:
-                await self._send_post(community, post, topic_id, post_type)
-            except TelegramBadRequest as e:
-                if "thread" in str(e).lower():
-                    logger.warning(
-                        f"Topic {topic_id} for community {community_id} ({post_type}) not found — "
-                        "clearing from DB. Will be recreated on next restart."
-                    )
-                    await self.db.clear_community_topic(community_id, post_type)
-                    return  # skip remaining posts for this topic
-                raise
-            await asyncio.sleep(BETWEEN_SENT_POSTS_DELAY)
+    async def _bootstrap_scan(self,vk,community,post_type,topic_id,state,lane):
+        """One-time date scan ignores legacy IDs and persists bounded page progress.
 
-        # Detect deleted posts
-        current_vk_ids = {p["id"] for p in vk_posts}
-        await self._check_deletions(vk, community, post_type, current_vk_ids)
+        Overlap tolerates normal feed movement. A pinned old item is not a
+        boundary. Two fully older pages or an empty result finish the scan;
+        unknown dates are quarantined and never used as boundary evidence.
+        """
+        community_id=community["vk_id"]
+        fetch=vk.get_wall_posts if post_type=="published" else vk.get_suggested_posts
+        key=(community_id,post_type)
+        cutoff=state["cutoff_ts"]
+        offset=lane["next_offset"];head=lane["head_high_id"];older=lane["older_pages"]
+        for _ in range(self.config.VK_CATCHUP_MAX_PAGES):
+            posts=await fetch(community_id,count=50,offset=offset)
+            if posts is None:
+                runtime_status.note(community_id,post_type,False)
+                await self._note_poll_failure(community,post_type,key)
+                return
+            runtime_status.note(community_id,post_type,True)
+            await self._note_poll_recovery(community,post_type,key)
+            valid=[p for p in posts if isinstance(p,dict) and type(p.get("id")) is int and p["id"]>0]
+            if offset==0:
+                head=max((p["id"] for p in valid),default=0)
+            for post in sorted(valid,key=lambda p:(p.get("date") if type(p.get("date")) is int else 0,p["id"])):
+                await self._send_post(community,post,topic_id,post_type)
+            # If VK returned only malformed items, do not claim a finished
+            # scan. Preserve pagination progress, leaving source records untrusted.
+            real=[p for p in valid if not p.get("is_pinned")]
+            if real and all(type(p.get("date")) is int and 0<p["date"]<cutoff for p in real) and len(valid)==len(posts):
+                older+=1
+            else:
+                older=0
+            if not posts or older>=2:
+                await self.db.finish_bootstrap_lane(community_id,post_type,head)
+                logger.info("Date bootstrap complete VK %s/%s; cutoff=%s; head=%s",community_id,post_type,cutoff,head)
+                return
+            offset+=40
+            await self.db.save_bootstrap_progress(community_id,post_type,offset,head,older)
+            await asyncio.sleep(BETWEEN_WALL_TYPES_DELAY)
+        logger.info("Date bootstrap VK %s/%s paused at offset %s (bounded page budget)",community_id,post_type,offset)
 
     # ── Poll failure tracking / admin alerts ─────────────────────────────────────
 
@@ -278,9 +328,11 @@ class VKPoller:
         stored_posts = await self.db.get_posts_by_community(
             community["vk_id"], post_type
         )
+        bootstrap=await self.db.get_bootstrap_state()
         candidates = [
             s for s in stored_posts
-            if s["vk_post_id"] >= min_vk_id
+            if (not bootstrap or (s["id"]>=1000000000 and s.get("source_date") is not None and s["source_date"]>=bootstrap["cutoff_ts"]))
+            and s["vk_post_id"] >= min_vk_id
             and s["vk_post_id"] not in current_vk_ids
             and s["created_at"] >= min_created_at
         ]
@@ -302,59 +354,116 @@ class VKPoller:
 
     # ── Send single post ──────────────────────────────────────────────────────
 
-    async def _send_post(
-        self,
-        community: dict,
-        post: dict,
-        topic_id: int,
-        post_type: str,
-    ):
+    async def _send_post(self, community: dict, post: dict, topic_id: int | None, post_type: str):
+        """Persist first; a dedicated worker delivers independent of VK availability."""
         community_id = community["vk_id"]
-
         content = VKClient.extract_post_content(post)
         content["author_link"] = VKClient.get_author_link(post, community_id)
         content["post_link"] = VKClient.get_post_link(community_id, post["id"])
         content["community_name"] = community.get("name", "")
-
-        content_json = json.dumps(content, ensure_ascii=False)
-
-        post_db_id = await self.db.save_post_get_id(
-            vk_post_id=post["id"],
-            community_id=community_id,
-            post_type=post_type,
-            tg_topic_id=topic_id,
-            content_json=content_json,
-        )
-
-        if post_db_id is None:
-            return  # Already exists
-
-        keyboard = get_schedule_keyboard(post_db_id)
-
-        msg_ids = await send_vk_post_to_topic(
-            bot=self.bot,
-            chat_id=self.config.GROUP_ID,
-            thread_id=topic_id,
-            content=content,
-            keyboard=keyboard,
-            is_suggested=(post_type == "suggested"),
-            post_db_id=post_db_id,
-        )
-
-        if msg_ids:
-            await self.db.update_post_message_id(post_db_id, msg_ids[0])
-            logger.info(
-                f"Sent {post_type} post vk_id={post['id']} "
-                f"community={community_id} → topic={topic_id}"
-            )
+        content_json=json.dumps(content,ensure_ascii=False)
+        if await self.db.get_bootstrap_state():
+            await self.db.save_bootstrap_candidate(post["id"],community_id,post_type,topic_id,content_json,post.get("date"))
         else:
-            # post_sender.py already falls back to a text-only send on photo failures,
-            # so this means everything failed (e.g. Telegram outage) — the DB row now
-            # exists (post_db_id), so this vk_post_id won't be retried; log loudly.
-            logger.error(
-                f"Failed to send {post_type} post vk_id={post['id']} "
-                f"community={community_id} → topic={topic_id} — no message was created"
+            await self.db.save_post_get_id(
+                vk_post_id=post["id"], community_id=community_id,post_type=post_type,
+                tg_topic_id=topic_id,content_json=content_json,
             )
+
+    async def delivery_loop(self):
+        while True:
+            try:
+                await self.db.release_bootstrap_deferred()
+                for row in await self.db.get_due_source_deletions():
+                    async with self._delivery_lock:
+                        await self._remove_source_messages(row)
+                due = await self.db.get_due_deliveries()
+                for row in due:
+                    await self._deliver_post(row)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Inbound delivery cycle failed; queue remains durable")
+            await asyncio.sleep(2)
+
+    async def _deliver_post(self, row: dict):
+        async with self._delivery_lock:
+            community = await self.db.get_community(row["community_id"])
+            if not community or not self.config.get_community_config(row["community_id"]):
+                await self.db.defer_post_delivery(row["id"],300)
+                return
+            topic_key = "published_topic_id" if row["post_type"] == "published" else "suggested_topic_id"
+            topic_id = community.get(topic_key)
+            lane=(row["community_id"],row["post_type"])
+            if not topic_id or lane in self._blocked_topics:
+                if lane not in self._blocked_topics:
+                    logger.error("Missing existing topic mapping VK %s/%s. Delivery deferred; no topic will be created. Repair binding manually.",*lane)
+                    self._blocked_topics.add(lane)
+                await self.db.defer_post_delivery(row["id"],300)
+                return
+            if row.get("tg_topic_id")!=topic_id:
+                # The durable delivery record belongs to a different topic.
+                # Never silently retarget even if an administrator changed config.
+                if await self.db.claim_post_delivery(row["id"],row.get("tg_topic_id")):
+                    await self.db.set_post_delivery(row["id"],"uncertain")
+                logger.error("Delivery #%s references a different topic; manual review required; no resend.",row["id"])
+                return
+            post_id = row["id"]
+            if not await self.db.claim_post_delivery(post_id, topic_id):
+                return
+            try:
+                content=json.loads(row["content_json"])
+                if not isinstance(content,dict):
+                    raise ValueError("Invalid content")
+            except (TypeError,ValueError):
+                await self.db.set_post_delivery(post_id,"failed")
+                logger.error("Corrupt inbound content for record %s",post_id)
+                return
+            tracker = TrackedSender(
+                self.bot, lambda ids: self.db.save_post_message_ids(post_id, ids)
+            )
+            try:
+                ids = await send_vk_post_to_topic(
+                    bot=tracker, chat_id=self.config.GROUP_ID, thread_id=topic_id,
+                    content=content, keyboard=get_schedule_keyboard(post_id),
+                    is_suggested=row["post_type"] == "suggested", post_db_id=post_id,
+                )
+                if not ids:
+                    raise RuntimeError("No confirmed Telegram messages")
+                await self.db.save_post_message_ids(post_id, ids)
+                await self.db.set_post_delivery(post_id, "sent")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # Only a definitive Telegram rejection with no successful
+                # messages is safely retryable. If any send succeeded, or
+                # the response is ambiguous, pause for review instead.
+                status = "uncertain"
+                next_attempt = 0
+                attempts = row.get("delivery_attempts", 0) + 1
+                if isinstance(exc, SAFE_REJECTION) and not tracker.ids:
+                    missing_topic = isinstance(exc, TelegramBadRequest) and any(x in str(exc).lower() for x in ("thread","topic_closed","topic not found","topic closed"))
+                    if missing_topic:
+                        self._blocked_topics.add(lane)
+                        status = "failed"
+                        logger.error("Existing topic %s rejected delivery for VK %s/%s; binding retained, lane paused until restart after manual verification.",topic_id,*lane)
+                    elif attempts < self.config.DELIVERY_MAX_ATTEMPTS:
+                        status = "pending"
+                        next_attempt = int(time.time()) + min(3600,self.config.DELIVERY_RETRY_SECONDS * 2 ** (attempts-1))
+                    else:
+                        status = "failed"
+                await self.db.set_post_delivery(post_id, status, next_attempt)
+                logger.warning("Post %s delivery %s (%s)",post_id,status,type(exc).__name__)
+                if status in ("failed", "uncertain") and lane not in self._blocked_topics:
+                    await safe_call(self.bot.send_message(
+                        chat_id=self.config.GROUP_ID,
+                        text=f"⚠️ Пост #{post_id} не подтверждён ({status}). Проверьте /review перед повтором.",
+                        message_thread_id=topic_id,
+                    ),logger,"Could not notify delivery review")
+            else:
+                # Supplemental private-forum warning is deliberately outside
+                # the durable send transaction and does not change delivery state.
+                await warn_about_quality(self.bot,self.db,self.config,post_id)
 
     # ── Handle deletion ───────────────────────────────────────────────────────
 
@@ -367,29 +476,49 @@ class VKPoller:
             f"VK post {vk_post_id} (community {community_id}) deleted — cleaning up."
         )
 
-        # 1. Delete from group topic
-        tg_msg_id = stored_post.get("tg_message_id")
-        if tg_msg_id:
+        async with self._delivery_lock:
+            stored_post = await self.db.get_post_by_id(post_id)
+            if not stored_post or stored_post.get("source_deleted"):
+                return
+            # Keep source/schedule history to avoid resurrecting deleted posts.
+            await self.db.mark_post_source_deleted(post_id)
+            # Keep the moderator source message for a confirmed public
+            # publication; the independent lifecycle review owns any explicit
+            # decision about the published channel record.
+            sent=await self.db.get_sent_channel_post_for_vk_id(vk_post_id,community_id)
+            if sent:
+                await self.db.complete_source_deletion(post_id,True)
+            else:
+                await self._remove_source_messages(stored_post)
+            for sched in await self.db.get_pending_scheduled_for_post(post_id):
+                if await self.db.mark_scheduled_post_cancelled(sched["id"]):
+                    if sched.get("job_id"):
+                        try:
+                            self.scheduler.remove_job(sched["job_id"])
+                        except JobLookupError:
+                            pass
+
+    async def _remove_source_messages(self, row: dict):
+        bootstrap=await self.db.get_bootstrap_state()
+        if bootstrap and (row["id"]<1000000000 or row.get("source_date") is None or row["source_date"]<bootstrap["cutoff_ts"]):
+            logger.warning("Historical deletion #%s left untouched in date bootstrap",row["id"])
+            await self.db.complete_source_deletion(row["id"],True)
+            return
+        community=await self.db.get_community(row["community_id"])
+        topic_key="published_topic_id" if row["post_type"]=="published" else "suggested_topic_id"
+        if not community or not row.get("tg_topic_id") or community.get(topic_key)!=row.get("tg_topic_id"):
+            logger.error("Historical source deletion #%s refers to an unverified topic; refusing Telegram message deletion.",row["id"])
+            await self.db.complete_source_deletion(row["id"],True)
+            return
+        done=True
+        for msg_id in message_ids(row,"tg_message_ids","tg_message_id"):
             try:
-                await self.bot.delete_message(
-                    chat_id=self.config.GROUP_ID,
-                    message_id=tg_msg_id,
-                )
-            except TelegramBadRequest as e:
-                logger.warning(f"Could not delete group message {tg_msg_id}: {e}")
-
-        # 2. Cancel pending APScheduler jobs for this post
-        scheduled = await self.db.get_pending_scheduled_for_post(post_id)
-        for sched in scheduled:
-            job_id = sched.get("job_id")
-            if job_id:
-                try:
-                    self.scheduler.remove_job(job_id)
-                    logger.info(f"Cancelled APScheduler job {job_id} for deleted VK post")
-                except JobLookupError:
-                    pass  # Already fired or never added
-            await self.db.mark_scheduled_post_cancelled(sched["id"])
-            await asyncio.sleep(BETWEEN_JOB_CANCELS_DELAY)
-
-        # 3. Remove from DB (cascade deletes scheduled_channel_posts)
-        await self.db.delete_post_by_id(post_id)
+                await self.bot.delete_message(chat_id=self.config.GROUP_ID,message_id=msg_id)
+            except TelegramBadRequest as exc:
+                if "message to delete not found" not in str(exc).lower():
+                    done=False
+                    logger.warning("Could not delete message %s: %s",msg_id,type(exc).__name__)
+            except Exception:
+                done=False
+                logger.exception("Could not delete message %s",msg_id)
+        await self.db.complete_source_deletion(row["id"],done)

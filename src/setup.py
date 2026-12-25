@@ -1,155 +1,60 @@
-"""
-Initial setup: create Telegram forum topics for each configured VK community.
-"""
-import asyncio
+
+"""Validate and reuse an existing Telegram forum; never create topics implicitly."""
 import logging
-
-from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest
-
 from config import Config
 from database import Database
-from tg_utils import safe_call
-from vk_client import VKClient
+from topic_bindings import TopicBindingError,plan_bindings,TOPIC_FIELDS
 
-logger = logging.getLogger(__name__)
+logger=logging.getLogger(__name__)
 
 
-async def _topic_exists(bot: Bot, chat_id: int, thread_id: int) -> bool:
-    """Return False if the forum topic has been deleted from Telegram."""
+async def verify_existing_topic(bot,chat_id,thread_id):
+    """Bot API cannot enumerate arbitrary forum topics. A typing action probes
+    the exact stored ID without sending a Telegram message. Unknown errors
+    are NOT interpreted as missing/permission to create.
+    """
     try:
-        await bot.send_chat_action(
-            chat_id=chat_id,
-            action="typing",
-            message_thread_id=thread_id,
-        )
-        return True
-    except TelegramBadRequest as e:
-        if "thread" in str(e).lower():
-            return False
-        return True  # Unknown error — assume exists to avoid false recreation
-    except Exception:
-        return True
+        ok=await bot.send_chat_action(chat_id=chat_id,action="typing",message_thread_id=thread_id)
+    except Exception as exc:
+        # Never echo bot token-bearing HTTP error payloads.
+        raise TopicBindingError(
+            f"Не удалось подтвердить topic ID {thread_id} в GROUP_ID={chat_id} ({type(exc).__name__}). "
+            "Проверьте существующий топик и права бота вручную. Создание/изменение топиков отключено."
+        ) from None
+    if ok is not True:
+        raise TopicBindingError(f"Telegram не подтвердил topic ID {thread_id}; запуск остановлен.")
 
 
-async def setup_communities(bot: Bot, db: Database, config: Config):
-    """Ensure every configured VK community has topics in the Telegram group."""
-    if not config.COMMUNITIES:
-        logger.warning("COMMUNITIES is empty — nothing to set up.")
-        return
+async def setup_communities(bot,db: Database,config: Config):
+    """Prevalidate all local mappings, then probe only those exact existing IDs.
 
-    for comm_cfg in config.COMMUNITIES:
-        community_id = comm_cfg.group_id
-        existing = await db.get_community(community_id)
-
-        pub_topic_id = existing.get("published_topic_id") if existing else None
-        sug_topic_id = existing.get("suggested_topic_id") if existing else None
-
-        # Verify each topic still exists in Telegram (could have been manually deleted)
-        if pub_topic_id and not await _topic_exists(bot, config.GROUP_ID, pub_topic_id):
-            logger.warning(
-                f"Published topic {pub_topic_id} for community {community_id} "
-                "not found in Telegram — will recreate."
-            )
-            await db.clear_community_topic(community_id, "published")
-            pub_topic_id = None
-
-        if sug_topic_id and not await _topic_exists(bot, config.GROUP_ID, sug_topic_id):
-            logger.warning(
-                f"Suggested topic {sug_topic_id} for community {community_id} "
-                "not found in Telegram — will recreate."
-            )
-            await db.clear_community_topic(community_id, "suggested")
-            sug_topic_id = None
-
-        if pub_topic_id and sug_topic_id:
-            # Both topics confirmed — just sync channel_id if it changed
-            if existing.get("channel_id") != comm_cfg.channel_id:
-                await db.upsert_community(
-                    vk_id=community_id,
-                    name=existing["name"],
-                    screen_name=existing.get("screen_name", ""),
-                    channel_id=comm_cfg.channel_id,
-                    published_topic_id=pub_topic_id,
-                    suggested_topic_id=sug_topic_id,
-                )
-                logger.info(
-                    f"Updated channel_id for community {community_id} → {comm_cfg.channel_id}"
-                )
-            else:
-                logger.info(
-                    f"Community {community_id} ({existing.get('name')}) already configured."
-                )
-            continue
-
-        # One or both topics missing — fetch VK info and create them
-        async with VKClient(comm_cfg.token, user_token=comm_cfg.user_token) as vk:
-            info = await vk.get_group_info(community_id)
-
-        name = comm_cfg.name
-        screen_name = info.get("screen_name", str(community_id)) if info else str(community_id)
-
+    Manual binding is an explicit opt-in to a known existing topic. This code
+    has no create_forum_topic path at all, including after a deleted topic.
+    """
+    rows,group,active,pending=await db.get_topic_binding_metadata()
+    plan=plan_bindings(config,rows,group,active,pending)
+    try:
+        chat=await bot.get_chat(config.GROUP_ID)
+    except Exception as exc:
+        raise TopicBindingError(
+            f"Не удалось подтвердить GROUP_ID={config.GROUP_ID} ({type(exc).__name__}). Проверьте доступ бота."
+        ) from None
+    if getattr(chat,"id",None)!=config.GROUP_ID or getattr(chat,"type",None)!="supergroup" or not getattr(chat,"is_forum",False):
+        raise TopicBindingError(f"GROUP_ID={config.GROUP_ID} не подтверждён как нужная существующая супергруппа-форум.")
+    for row in plan["proposed"]:
+        for field in TOPIC_FIELDS:
+            await verify_existing_topic(bot,config.GROUP_ID,row[field])
+        logger.info("ВК %s: подтверждены существующие topic ID %s/%s; watermark %s/%s",
+            row["vk_id"],row["published_topic_id"],row["suggested_topic_id"],row["last_post_id"],row["last_suggest_id"])
+    # Channel IDs are separately verified as existing publication targets before
+    # explicit rebind is written. Bot API does not expose a link between VK and
+    # Telegram channel; the operator's checked config provides that association.
+    for channel_id in sorted({r["channel_id"] for r in plan["proposed"]}):
         try:
-            if not pub_topic_id:
-                pub_topic = await bot.create_forum_topic(
-                    chat_id=config.GROUP_ID,
-                    name=f"📢 {name}",
-                )
-                pub_topic_id = pub_topic.message_thread_id
-                await _send_welcome(
-                    bot, config.GROUP_ID, pub_topic_id,
-                    f"📢 Здесь будут появляться новые <b>опубликованные посты</b> "
-                    f'из <a href="https://vk.com/{screen_name}">{name}</a>.\n\n'
-                    f"Канал публикации: {comm_cfg.channel_id}",
-                )
-                await asyncio.sleep(0.5)
-
-            if not sug_topic_id:
-                sug_topic = await bot.create_forum_topic(
-                    chat_id=config.GROUP_ID,
-                    name=f"💡 {name} — Предложки",
-                )
-                sug_topic_id = sug_topic.message_thread_id
-                await _send_welcome(
-                    bot, config.GROUP_ID, sug_topic_id,
-                    f"💡 Здесь будут появляться <b>предложенные посты</b> "
-                    f'из <a href="https://vk.com/{screen_name}">{name}</a>.\n\n'
-                    f"Канал публикации: {comm_cfg.channel_id}",
-                )
-
-        except TelegramBadRequest as e:
-            logger.error(
-                f"Cannot create topics for community {community_id}: {e}\n"
-                "Make sure the group is a supergroup with Topics enabled "
-                "and the bot is an admin with 'Manage Topics' permission."
-            )
-            continue
-
-        await db.upsert_community(
-            vk_id=community_id,
-            name=name,
-            screen_name=screen_name,
-            channel_id=comm_cfg.channel_id,
-            published_topic_id=pub_topic_id,
-            suggested_topic_id=sug_topic_id,
-        )
-
-        logger.info(
-            f"✅ Set up community '{name}' ({community_id}): "
-            f"pub_topic={pub_topic_id}, sug_topic={sug_topic_id}, "
-            f"channel={comm_cfg.channel_id}"
-        )
-        await asyncio.sleep(1)
-
-
-async def _send_welcome(bot: Bot, chat_id: int, thread_id: int, text: str):
-    await safe_call(
-        bot.send_message(
-            chat_id=chat_id,
-            message_thread_id=thread_id,
-            text=text,
-            parse_mode="HTML",
-        ),
-        logger,
-        f"Could not send welcome message to topic {thread_id}",
-    )
+            channel=await bot.get_chat(channel_id)
+        except Exception as exc:
+            raise TopicBindingError(f"Не удалось подтвердить канал {channel_id} ({type(exc).__name__}); запуск остановлен.") from None
+        if getattr(channel,"id",None)!=channel_id or getattr(channel,"type",None)!="channel":
+            raise TopicBindingError(f"channel_id={channel_id} не подтверждён как Telegram-канал.")
+    await db.apply_forum_binding_plan(plan)
+    logger.info("Все Telegram-привязки подтверждены; новые топики не создавались.")

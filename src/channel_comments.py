@@ -12,6 +12,7 @@ comments disabled after the fact, bot removed from the group —
 flush_stale_continuations() posts the continuation standalone instead of
 losing it.
 """
+import asyncio
 import logging
 import time
 from typing import Optional
@@ -23,6 +24,7 @@ from config import Config
 from database import Database
 from post_sender import build_continuation_messages
 from tg_utils import safe_call
+from tracked_send import SAFE_REJECTION
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +73,9 @@ async def handle_forwarded_channel_post(message: Message, db: Database):
         return
     channel_id, channel_msg_id = origin
 
+    # The automatic forward may arrive before the channel send response is
+    # stored. Keep the correlation durable so the worker can recover it.
+    await db.record_forward(channel_id,channel_msg_id,message.chat.id,message.message_id)
     pending = await db.get_pending_continuation(channel_id, channel_msg_id)
     if not pending:
         return
@@ -81,34 +86,43 @@ async def handle_forwarded_channel_post(message: Message, db: Database):
 async def _send_continuation(
     bot: Bot, chat_id: int, reply_to_message_id: Optional[int], pending: dict, db: Database
 ):
+    if not await db.claim_continuation(pending["id"]):
+        return
     chunks = build_continuation_messages(pending["continuation_text"])
-    for chunk in chunks:
-        msg = await safe_call(
-            bot.send_message(
-                chat_id=chat_id,
-                text=chunk,
-                parse_mode="HTML",
-                reply_to_message_id=reply_to_message_id,
-                disable_web_page_preview=True,
-            ),
-            logger,
-            f"Could not send continuation comment to {chat_id}",
-        )
-        if msg is None:
-            logger.warning(
-                f"Continuation {pending['id']} failed mid-send, will retry via timeout flush"
+    start = pending.get("next_chunk",0)
+    if start:
+        reply_to_message_id = None
+    try:
+        for index, chunk in enumerate(chunks[start:],start=start):
+            await bot.send_message(
+                chat_id=chat_id,text=chunk,parse_mode="HTML",
+                reply_to_message_id=reply_to_message_id,disable_web_page_preview=True,
             )
-            return
-        reply_to_message_id = None  # only the first chunk replies to the post
-
-    await db.mark_continuation_sent(pending["id"])
+            await db.record_continuation_chunk(pending["id"],index+1)
+            reply_to_message_id = None
+        await db.mark_continuation_sent(pending["id"])
+    except asyncio.CancelledError:
+        raise
+    except SAFE_REJECTION:
+        # A known rejection can retry from the last confirmed chunk.
+        await db.reset_continuation_pending(pending["id"])
+        logger.warning("Continuation %s rejected; retry pending",pending["id"])
+    except Exception:
+        await db.mark_continuation_uncertain(pending["id"])
+        logger.warning("Continuation %s uncertain; refusing duplicate send",pending["id"])
 
 
 async def flush_stale_continuations(bot: Bot, db: Database, config: Config):
     """Called once per VK poll cycle: fallback-post any continuation whose
     discussion-group mirror never showed up in time."""
+    ready = await db.get_ready_continuations()
+    handled = {r["id"] for r in ready}
+    for row in ready:
+        await _send_continuation(bot,row["chat_id"],row["message_id"],row,db)
     cutoff = int(time.time()) - PENDING_TIMEOUT_SECONDS
     for row in await db.get_stale_pending_continuations(cutoff):
+        if row["id"] in handled:
+            continue
         linked_chat_id = await _get_linked_chat_id(bot, row["channel_id"])
         if not linked_chat_id:
             logger.warning(
@@ -137,3 +151,15 @@ async def _notify_continuation_failed(bot: Bot, db: Database, config: Config, ch
         logger,
         f"Could not send continuation-failure notice for channel {channel_id}",
     )
+
+async def continuation_loop(bot: Bot, db: Database, config: Config):
+    """Run independently even when VK polling is disabled."""
+    while True:
+        try:
+            await flush_stale_continuations(bot,db,config)
+            await db.prune_forwarded_posts()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Continuation cycle failed")
+        await asyncio.sleep(30)

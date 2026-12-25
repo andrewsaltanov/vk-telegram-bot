@@ -1,0 +1,227 @@
+"""Offline publication/preview parity; no network, real channels or DB writes."""
+import html
+import json
+import re
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock,patch
+
+from aiogram.types import BufferedInputFile
+
+with patch("dotenv.load_dotenv"):
+    from handlers import editor
+    from callbacks import PreviewCallback
+
+from post_sender import (
+    BRAND_TEXT,MAX_TEXT,_rendered_units,build_channel_caption,build_continuation_messages,
+    send_channel_preview,send_post_to_channel,send_vk_post_to_topic,
+)
+
+
+GROUP=-1001234567890
+CHANNEL=-1009876543210
+
+
+class Recorder:
+    def __init__(self):
+        self.calls=[]
+        self.next_id=1
+    def _id(self):
+        item=SimpleNamespace(message_id=self.next_id)
+        self.next_id+=1
+        return item
+    async def send_message(self,**kw):
+        self.calls.append(("message",kw.copy()))
+        return self._id()
+    async def send_photo(self,**kw):
+        kw=kw.copy()
+        p=kw.pop("photo")
+        kw["photo"]=(p.filename,p.data)
+        self.calls.append(("photo",kw))
+        return self._id()
+    async def send_media_group(self,**kw):
+        kw=kw.copy()
+        media=kw.pop("media")
+        kw["media"]=[(m.media.filename,m.media.data,m.caption,m.parse_mode) for m in media]
+        self.calls.append(("album",kw))
+        return [self._id() for _ in media]
+
+
+def normalized_calls(recorder):
+    result=[]
+    for method,kwargs in recorder.calls:
+        kw=kwargs.copy()
+        kw.pop("chat_id",None)
+        kw.pop("message_thread_id",None)
+        result.append((method,kw))
+    return result
+
+
+def rendered_text(text):
+    return html.unescape(re.sub(r"<[^>]+>","",text))
+
+
+def fake_config():
+    from datetime import timezone
+    return SimpleNamespace(GROUP_ID=GROUP,ADMIN_IDS=[42],TIMEZONE="UTC",tz=timezone.utc)
+
+
+def fake_post(content,**kw):
+    row={"id":21,"vk_post_id":321,"community_id":11,"post_type":"suggested","tg_topic_id":101,
+         "content_json":json.dumps(content,ensure_ascii=False),"override_text":None}
+    row.update(kw)
+    return row
+
+
+class TextTests(unittest.TestCase):
+    def test_unicode_suggested_remainder_and_published_link(self):
+        raw=("Сдаётся <студия> & Квартира 😀. Цена 35 000 рублей в месяц! " * 180)+"КОНЕЦ"
+        content={"text":raw,"author_link":"https://vk.com/id123","post_link":"https://vk.com/wall-11_321"}
+        caption,remainder=build_channel_caption(content,MAX_TEXT,True)
+        self.assertIn("Продолжение описания",caption)
+        prefix=rendered_text(caption).split("…",1)[0]
+        self.assertEqual(raw[:len(prefix)],prefix)
+        self.assertEqual(raw[len(prefix):].strip(),remainder)
+        comments=build_continuation_messages(remainder)
+        self.assertIn("КОНЕЦ",comments[-1])
+        self.assertTrue(all(_rendered_units(c)<=MAX_TEXT for c in [caption,*comments]))
+        wall,remaining=build_channel_caption(content,MAX_TEXT,False)
+        self.assertIsNone(remaining)
+        self.assertIn("Полный пост смотрите на стене в VK",wall)
+        self.assertIn(content["post_link"],wall)
+        self.assertLessEqual(_rendered_units(wall),MAX_TEXT)
+
+    def test_short_text_retains_historical_original_and_links(self):
+        text="  Автор <без> исправлений!\nЦена 35 000 ₽  "
+        body,remaining=build_channel_caption(
+            {"text":text,"author_link":"https://vk.com/id42","post_link":"https://vk.com/wall-11_321",
+             "links":["https://example.test/abc"]},MAX_TEXT,False)
+        self.assertIsNone(remaining)
+        self.assertTrue(rendered_text(body).startswith(text.strip()))
+        self.assertIn("https://vk.com/wall-11_321",body)
+        self.assertIn("https://example.test/abc",body)
+
+
+class PayloadParityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_service_hashtags_on_render_only_all_lanes(self):
+        raw="Автор #Сдаю_гнездышко@yuytnoe_gnezdishko  @yuytnoe_gnezdishko #другой@yuytnoe_gnezdishko."
+        content={"text":raw}
+        expected="Автор #Сдаю_гнездышко  @yuytnoe_gnezdishko #другой@yuytnoe_gnezdishko."
+        for suggested in (True,False):
+            a,b,c=Recorder(),Recorder(),Recorder()
+            await send_post_to_channel(a,CHANNEL,content,suggested)
+            await send_channel_preview(b,GROUP,content,suggested,message_thread_id=101)
+            await send_vk_post_to_topic(c,GROUP,101,content,is_suggested=suggested)
+            for recorder in (a,b,c):
+                self.assertTrue(rendered_text(recorder.calls[0][1]["text"]).startswith(expected))
+            self.assertEqual(normalized_calls(a),normalized_calls(b))
+            self.assertEqual(content["text"],raw)
+
+    async def test_service_hashtag_in_suggested_overflow_comment(self):
+        raw="Длинное объявление 😀. " * 350 + "#проверено@yuytnoe_gnezdishko #неизвестный@yuytnoe_gnezdishko"
+        content={"text":raw}
+        a,b=Recorder(),Recorder()
+        pa=await send_post_to_channel(a,CHANNEL,content,True)
+        pb=await send_channel_preview(b,GROUP,content,True,message_thread_id=101)
+        self.assertEqual(pa,pb)
+        self.assertIn("#проверено #неизвестный@yuytnoe_gnezdishko",pa[1])
+        self.assertNotIn("#проверено@yuytnoe_gnezdishko",pa[1])
+        self.assertEqual(content["text"],raw)
+
+    async def test_real_photo_caption_and_preview_have_identical_payload(self):
+        content={"text":"Сдаётся комната! Цена 15 000 ₽.","photos":["https://example.test/p"],
+                 "author_link":"https://vk.com/id42","post_link":"https://vk.com/wall-11_321"}
+        a,b=Recorder(),Recorder()
+        with patch("post_sender._download_photos",new=AsyncMock(side_effect=lambda urls:[BufferedInputFile(b"photo","p.jpg")])):
+            pa=await send_post_to_channel(a,CHANNEL,content,True)
+            pb=await send_channel_preview(b,GROUP,content,True,message_thread_id=101)
+        self.assertEqual(pa,pb)
+        self.assertEqual(normalized_calls(a),normalized_calls(b))
+        self.assertEqual(a.calls[0][0],"photo")
+        self.assertEqual(b.calls[0][1]["chat_id"],GROUP)
+        self.assertEqual(b.calls[0][1]["message_thread_id"],101)
+        self.assertNotIn("reply_markup",b.calls[0][1])
+        self.assertIn("Сдаётся комната",b.calls[0][1]["caption"])
+
+    async def test_album_long_suggested_and_published_parity(self):
+        text=("Уютная квартира! Цена & условия: 35 000₽ 😀.\n" * 230)+"Последнее слово"
+        content={"text":text,"photos":["a","b"],"post_link":"https://vk.com/wall-11_321"}
+        for suggested in (True,False):
+            a,b=Recorder(),Recorder()
+            with patch("post_sender._download_photos",new=AsyncMock(side_effect=lambda urls:[BufferedInputFile(b"x","a.jpg"),BufferedInputFile(b"y","b.jpg")])):
+                pa=await send_post_to_channel(a,CHANNEL,content,suggested)
+                pb=await send_channel_preview(b,GROUP,content,suggested,message_thread_id=101)
+            self.assertEqual(pa,pb)
+            self.assertEqual(normalized_calls(a),normalized_calls(b))
+            self.assertEqual(a.calls[0][0],"album")
+            self.assertEqual(len(a.calls[0][1]["media"]),2)
+            text_calls=[kw for method,kw in a.calls if method=="message"]
+            self.assertEqual(len(text_calls),1)
+            self.assertEqual(text_calls[0]["reply_to_message_id"],1)
+            self.assertTrue(text_calls[0]["text"].startswith("<blockquote expandable>"))
+            self.assertLessEqual(_rendered_units(text_calls[0]["text"]),MAX_TEXT)
+            if suggested:
+                self.assertIn("Последнее слово",pa[1])
+                self.assertIn("Продолжение описания",text_calls[0]["text"])
+            else:
+                self.assertIsNone(pa[1])
+                self.assertIn("Полный пост смотрите на стене в VK",text_calls[0]["text"])
+
+    async def test_photo_failure_uses_identical_full_text_fallback(self):
+        text="Очень длинное объявление. " * 800 + "Последнее слово."
+        content={"text":text,"photos":["a","b"],"author_link":"https://vk.com/id555"}
+        a,b=Recorder(),Recorder()
+        with patch("post_sender._download_photos",new=AsyncMock(return_value=[])):
+            pa=await send_post_to_channel(a,CHANNEL,content,True)
+            pb=await send_channel_preview(b,GROUP,content,True,message_thread_id=1)
+        self.assertEqual(pa,pb)
+        self.assertTrue(pa[2])
+        self.assertEqual(normalized_calls(a),normalized_calls(b))
+        self.assertTrue(all(call[0]=="message" for call in b.calls))
+        self.assertTrue(all("message_thread_id" not in call[1] for call in b.calls))
+        self.assertIn("Последнее слово.",pa[1])
+        self.assertIn("Продолжение описания",b.calls[0][1]["text"])
+
+
+class EditorPreviewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_quality_evidence_separate_from_pending_exact_payload(self):
+        post=fake_post({"text":"Авторский текст 35 000 ₽","photos":["old"]})
+        queued={"text":"Снимок расписания 35 000 ₽","photos":["snapshot"]}
+        db=SimpleNamespace(
+            get_post_by_id=AsyncMock(return_value=post),
+            get_pending_scheduled_for_post=AsyncMock(return_value=[{"content_json":json.dumps(queued),"is_suggested":True}]),
+        )
+        message=SimpleNamespace(chat=SimpleNamespace(id=GROUP),message_thread_id=101,reply=AsyncMock())
+        callback=SimpleNamespace(message=message,from_user=SimpleNamespace(id=42),answer=AsyncMock())
+        report={"matches":[{"post_id":8,"vk_post_id":88,"community_id":11,"community_name":"A < B",
+                              "post_type":"published","tg_message_id":70,"tg_topic_id":101,
+                              "reasons":["Очень похожий текст","Совпадает фото"],
+                              "text_excerpt":"Авторский текст 30 000 ₽",
+                              "prior_publication":{"sent_count":1},
+                              "price_change":{"old":{"display":"30 000 ₽"},"new":{"display":"35 000 ₽"}}}],
+                "advertising":["Рекламная формулировка"],"prior_publication":{},"current_price":None}
+        transport=Recorder()
+        with patch.object(editor,"analyze_post_quality",new=AsyncMock(return_value=report)), \
+             patch.object(editor,"send_channel_preview",new=AsyncMock(return_value=([1,2],"Остаток оригинала 😀",False))) as preview:
+            await editor.preview_ad(callback,PreviewCallback(post_db_id=21),db,fake_config(),transport)
+        preview.assert_awaited_once_with(transport,GROUP,queued,True,message_thread_id=101)
+        body="\n".join(call.args[0] for call in message.reply.await_args_list)
+        self.assertIn("Подозрительные совпадения",body)
+        self.assertIn("30 000 ₽ ↔ 35 000 ₽",body)
+        self.assertIn("Предпросмотр продолжения в связанном обсуждении",body)
+        for chunk in build_continuation_messages("Остаток оригинала 😀"):
+            self.assertIn(chunk,body)
+        self.assertIn("Возможная реклама",body)
+        self.assertIn("A &lt; B",body)
+        self.assertIn("В канал ничего не опубликовано",body)
+        self.assertNotIn("Рекламная формулировка",queued["text"])
+
+    async def test_group_scope_forbids_any_preview_send_outside_group(self):
+        message=SimpleNamespace(chat=SimpleNamespace(id=CHANNEL),message_thread_id=None,reply=AsyncMock())
+        with patch.object(editor,"send_channel_preview",new=AsyncMock()) as preview:
+            await editor._send_preview(message,object(),fake_config(),fake_post({"text":"test"}),Recorder())
+        preview.assert_not_awaited()
+
+
+if __name__=="__main__":
+    unittest.main()

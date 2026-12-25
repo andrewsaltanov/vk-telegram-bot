@@ -1,20 +1,34 @@
 # Секреты — никогда не коммитить
 .env
-communities.json
+.env.*
+!.env.example
+communities*.json
+!communities.example.json
+*.pem
+*.key
+*.p12
 
-# База данных
+# SQLite, состояние и резервные копии
 data/
+backups/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
 
 # Python
 __pycache__/
 *.py[cod]
-*.pyo
 .venv/
 venv/
+.pytest_cache/
+.coverage
 
 # macOS
 .DS_Store
 
 # Claude Code
 .claude/
-claude.md   
+claude.md

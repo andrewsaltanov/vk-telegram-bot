@@ -1,25 +1,39 @@
-"""
-Schedule board: a silently-editable, pinned message showing the pending
-publication queue for a community's channel. Mirrored into both the
-published and suggested topics, since admins schedule posts from either.
-
-Injected via init() from main.py to avoid circular imports.
-"""
+"""Interactive, pinned per-community schedule, mirrored in both forum topics."""
+import asyncio
 import html
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, time
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import InlineKeyboardButton
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from callbacks import BoardActionCallback, BoardViewCallback, ChannelPolicyCallback, QueueActionCallback, ModerationListCallback
 from tg_utils import safe_call
+from ux_utils import channel_policy, format_policy, policy_free_slots
 
 logger = logging.getLogger(__name__)
-
 _bot: Bot | None = None
 _db = None
 _config = None
+_views: dict[tuple[int, int], tuple[int, int]] = {}
+_locks: dict[int, asyncio.Lock] = {}
+PAGE_SIZE = 8
+STATUS = {
+    "pending": "⏰ В очереди",
+    "processing": "⚙️ Обработка",
+    "sending": "📤 Отправка",
+    "sent": "✅ Опубликован",
+    "failed": "⚠️ Ошибка",
+    "uncertain": "❔ Проверить",
+    "cancelled": "❌ Отменён",
+}
+_BOARD_TOPICS = (
+    ("published_topic_id", "schedule_board_msg_id", "set_schedule_board_msg_id"),
+    ("suggested_topic_id", "suggested_board_msg_id", "set_suggested_board_msg_id"),
+)
 
 
 def init(bot, db, config):
@@ -27,122 +41,143 @@ def init(bot, db, config):
     _bot, _db, _config = bot, db, config
 
 
-# (topic id field, stored board-message-id field, DB setter method name) — same
-# queue text is mirrored into whichever of these topics the community has.
-_BOARD_TOPICS = (
-    ("published_topic_id", "schedule_board_msg_id", "set_schedule_board_msg_id"),
-    ("suggested_topic_id", "suggested_board_msg_id", "set_suggested_board_msg_id"),
-)
+def remember_board_view(community_id: int, topic_id: int, day: int, page: int):
+    _views[(community_id, topic_id)] = (day, page)
+
+
+async def render_board(db, config, community: dict, day: int = 0, page: int = 0):
+    """Render a bounded page, always re-reading live DB state."""
+    day = 1 if day == 1 else 0
+    now = datetime.now(config.tz)
+    chosen = now.date() + timedelta(days=day)
+    start = datetime.combine(chosen, time.min, tzinfo=config.tz)
+    end = datetime.combine(chosen + timedelta(days=1), time.min, tzinfo=config.tz)
+    channel = community["channel_id"]
+    policy = await channel_policy(db, config, channel)
+    all_rows = await db.get_channel_schedule(channel, int(start.timestamp()), int(end.timestamp()))
+    # Cancelled history consumes no slot. Keep it visible as a total, not
+    # endless rows after a series of reschedules.
+    rows = [r for r in all_rows if r.get("status") != "cancelled"]
+    rows.sort(key=lambda r: (r["schedule_time"], r["id"]))
+    pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    records = rows[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+    reserved = await db.get_reserved_for_channel(channel)
+    free = [
+        slot for slot in policy_free_slots(now, reserved, policy, days=3)
+        if slot.date() == chosen
+    ]
+    cid = community["vk_id"]
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(text=("• " if day == 0 else "") + "Сегодня", callback_data=BoardViewCallback(community_id=cid,day=0,page=0).pack()),
+        InlineKeyboardButton(text=("• " if day == 1 else "") + "Завтра", callback_data=BoardViewCallback(community_id=cid,day=1,page=0).pack()),
+        InlineKeyboardButton(text="🔄", callback_data=BoardViewCallback(community_id=cid,day=day,page=page).pack()),
+    )
+    lines = [
+        f"📅 <b>{html.escape(community['name'][:120])} — {'сегодня' if day == 0 else 'завтра'}, {chosen.strftime('%d.%m')}</b>",
+        f"Окно: {format_policy(policy)}",
+        f"Записей: {len(rows)} · стр. {page + 1}/{pages}",
+        "",
+    ]
+    if not records:
+        lines.append("Публикаций на этот день нет.")
+    for row in records:
+        t = datetime.fromtimestamp(row["schedule_time"], config.tz).strftime("%H:%M")
+        status = STATUS.get(row.get("status"), "• " + html.escape(str(row.get("status"))))
+        try:
+            preview = json.loads(row.get("content_json") or "{}").get("text") or ""
+            preview = " ".join(preview.split())[:55]
+        except (ValueError, TypeError, AttributeError):
+            preview = ""
+        lines.append(f"{t} · {status} · #{row['id']}" + (f" — {html.escape(preview)}" if preview else ""))
+        builder.row(InlineKeyboardButton(
+            text=f"{t} · #{row['id']} • Открыть",
+            callback_data=QueueActionCallback(record_id=row["id"],action="open").pack(),
+        ))
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton(text="◀",callback_data=BoardViewCallback(community_id=cid,day=day,page=page-1).pack()))
+        if page + 1 < pages:
+            nav.append(InlineKeyboardButton(text="▶",callback_data=BoardViewCallback(community_id=cid,day=day,page=page+1).pack()))
+        if nav:
+            builder.row(*nav)
+    lines += [
+        "",
+        "🟩 Свободно: " + (", ".join(t.strftime("%H:%M") for t in free[:16]) or "нет")
+        + (f" (+{len(free)-16}, /calendar)" if len(free) > 16 else ""),
+    ]
+    builder.row(
+        InlineKeyboardButton(text="👥 Модерация",callback_data=ModerationListCallback(community_id=cid,status="pending",page=0).pack()),
+        InlineKeyboardButton(text="⚙️ Настройки",callback_data=ChannelPolicyCallback(community_id=cid,action="show").pack()),
+    )
+    builder.row(InlineKeyboardButton(
+        text="↪️ Уплотнить очередь (предпросмотр)",
+        callback_data=BoardActionCallback(community_id=cid,action="compact").pack(),
+    ))
+    return "\n".join(lines), builder.as_markup(), page
 
 
 async def refresh_schedule_board(community_vk_id: int) -> None:
-    """Rebuild and pin the pending-publications board in every topic the community has."""
     if _bot is None or _db is None or _config is None:
         return
-
-    community = await _db.get_community(community_vk_id)
-    if not community:
-        return
-
-    pending = await _db.get_pending_for_channel(community["channel_id"])
-    board_text = _build_board_text(pending)
-
-    for topic_key, msg_id_key, setter_name in _BOARD_TOPICS:
-        topic_id = community.get(topic_key)
-        if not topic_id:
-            continue
-        await _refresh_board_message(
-            community_vk_id=community_vk_id,
-            topic_id=topic_id,
-            board_msg_id=community.get(msg_id_key),
-            board_text=board_text,
-            save_msg_id=getattr(_db, setter_name),
-        )
+    lock = _locks.setdefault(community_vk_id, asyncio.Lock())
+    async with lock:
+        community = await _db.get_community(community_vk_id)
+        if not community or not community.get("channel_id"):
+            return
+        for topic_key, msg_id_key, setter_name in _BOARD_TOPICS:
+            topic_id = community.get(topic_key)
+            if not topic_id:
+                continue
+            day, page = _views.get((community_vk_id,topic_id), (0,0))
+            board_text, markup, page = await render_board(_db,_config,community,day,page)
+            remember_board_view(community_vk_id,topic_id,day,page)
+            await _refresh_board_message(
+                community_vk_id,topic_id,community.get(msg_id_key),
+                board_text,markup,getattr(_db,setter_name),
+            )
 
 
-async def _refresh_board_message(
-    community_vk_id: int,
-    topic_id: int,
-    board_msg_id: int | None,
-    board_text: str,
-    save_msg_id,
-) -> None:
-    """Edit (or create) and pin one board message. `save_msg_id` persists the
-    message id under whichever DB column this topic's board uses."""
+async def _refresh_board_message(community_vk_id,topic_id,board_msg_id,board_text,markup,save_msg_id):
     if board_msg_id:
-        needs_recreate = False
         try:
             await _bot.edit_message_text(
-                chat_id=_config.GROUP_ID,
-                message_id=board_msg_id,
-                text=board_text,
-                parse_mode="HTML",
+                chat_id=_config.GROUP_ID,message_id=board_msg_id,
+                text=board_text,parse_mode="HTML",reply_markup=markup,
+                disable_web_page_preview=True,
             )
         except TelegramBadRequest as e:
             err = str(e).lower()
             if "message to edit not found" in err or "message_id_invalid" in err:
-                logger.info(f"Board message {board_msg_id} was deleted — will recreate.")
-                await save_msg_id(community_vk_id, None)
-                needs_recreate = True
+                await save_msg_id(community_vk_id,None)
             elif "message is not modified" in err:
-                pass  # content already up to date — still (re-)pin below
-            else:
-                logger.warning(
-                    f"Could not edit schedule board {board_msg_id} for community {community_vk_id}: {e}"
-                )
+                await _pin_board_message(board_msg_id)
                 return
-        except Exception as e:
-            logger.warning(
-                f"Could not edit schedule board {board_msg_id} for community {community_vk_id}: {e}"
-            )
+            else:
+                logger.warning("Could not edit schedule board %s",board_msg_id)
+                return
+        except Exception:
+            logger.warning("Could not edit schedule board %s",board_msg_id)
             return
-
-        if not needs_recreate:
+        else:
             await _pin_board_message(board_msg_id)
             return
-
     try:
         msg = await _bot.send_message(
-            chat_id=_config.GROUP_ID,
-            message_thread_id=topic_id,
-            text=board_text,
-            parse_mode="HTML",
-            disable_notification=True,
+            chat_id=_config.GROUP_ID,message_thread_id=topic_id,text=board_text,
+            parse_mode="HTML",reply_markup=markup,disable_notification=True,
+            disable_web_page_preview=True,
         )
-        await save_msg_id(community_vk_id, msg.message_id)
+        await save_msg_id(community_vk_id,msg.message_id)
         await _pin_board_message(msg.message_id)
-    except Exception as e:
-        logger.warning(
-            f"Could not send schedule board to topic {topic_id} for community {community_vk_id}: {e}"
-        )
+    except Exception:
+        logger.warning("Could not send schedule board to topic %s",topic_id)
 
 
-async def _pin_board_message(message_id: int) -> None:
-    """Pin the board message in its topic — re-pinning an already-pinned message is a no-op,
-    so this is safe to call on every refresh (covers admins accidentally unpinning it)."""
+async def _pin_board_message(message_id: int):
     await safe_call(
-        _bot.pin_chat_message(
-            chat_id=_config.GROUP_ID,
-            message_id=message_id,
-            disable_notification=True,
-        ),
-        logger,
-        f"Could not pin schedule board message {message_id}",
+        _bot.pin_chat_message(chat_id=_config.GROUP_ID,message_id=message_id,disable_notification=True),
+        logger,"Could not pin schedule board",
     )
-
-
-def _build_board_text(pending: list) -> str:
-    if not pending:
-        return "📅 Запланированных публикаций нет."
-
-    tz = _config.tz
-    lines = ["📅 <b>Очередь публикаций в канале:</b>"]
-    for r in pending:
-        t = datetime.fromtimestamp(r["schedule_time"], tz).strftime("%d.%m %H:%M")
-        try:
-            text = json.loads(r["content_json"]).get("text", "").strip()
-        except (json.JSONDecodeError, TypeError):
-            text = ""
-        preview = html.escape(text[:50]) + "…" if text else ""
-        lines.append(f"• {t}" + (f" — {preview}" if preview else ""))
-    return "\n".join(lines)

@@ -10,6 +10,7 @@ import asyncio
 import logging
 
 import aiohttp
+import runtime_status
 
 logger = logging.getLogger(__name__)
 
@@ -29,12 +30,12 @@ async def _get_long_poll_session(
         ) as resp:
             data = await resp.json()
         if "error" in data:
-            logger.error(f"groups.getLongPollServer failed for group {group_id}: {data['error']}")
+            logger.error("groups.getLongPollServer failed for group %s: code=%s",group_id,data["error"].get("error_code"))
             return None
         resp_data = data.get("response") or {}
         if not all(k in resp_data for k in ("key", "server", "ts")):
             logger.error(
-                f"groups.getLongPollServer returned unusable session for group {group_id}: {data}"
+                f"groups.getLongPollServer returned unusable session for group {group_id}"
             )
             return None
         if not str(resp_data["server"]).startswith(("http://", "https://")):
@@ -43,7 +44,7 @@ async def _get_long_poll_session(
     except Exception as e:
         logger.warning(
             f"groups.getLongPollServer network error for group {group_id}: "
-            f"{type(e).__name__}: {str(e).replace(token, '***')}"
+            f"{type(e).__name__}"
         )
         return None
 
@@ -53,11 +54,14 @@ async def run_long_poll(comm_cfg, poller) -> None:
     token = comm_cfg.token
     async with aiohttp.ClientSession() as session:
         lp_session = None
+        reconnect_delay = RECONNECT_DELAY_SECONDS
         while True:
             if lp_session is None:
                 lp_session = await _get_long_poll_session(session, token, group_id)
                 if lp_session is None:
-                    await asyncio.sleep(RECONNECT_DELAY_SECONDS)
+                    runtime_status.note(group_id,"long_poll",False)
+                    await asyncio.sleep(reconnect_delay)
+                    reconnect_delay=min(300,reconnect_delay*2)
                     continue
 
             try:
@@ -80,19 +84,24 @@ async def run_long_poll(comm_cfg, poller) -> None:
             except Exception as e:
                 logger.warning(
                     f"Long Poll network error for group {group_id}: "
-                    f"{type(e).__name__}: {str(e).replace(token, '***')}"
+                    f"{type(e).__name__}"
                 )
                 # The session itself may be the cause (e.g. a broken "server"
                 # value) — don't silently keep retrying with the same state
                 # forever; discard it and re-fetch a fresh one next iteration.
+                runtime_status.note(group_id,"long_poll",False)
+                poller.request_published_catchup(group_id)
                 lp_session = None
-                await asyncio.sleep(RECONNECT_DELAY_SECONDS)
+                await asyncio.sleep(reconnect_delay)
+                reconnect_delay=min(300,reconnect_delay*2)
                 continue
 
             try:
                 failed = data.get("failed")
                 if failed == 1:
                     # History gap — VK supplies a fresh ts to resume from, same session.
+                    runtime_status.note(group_id,"long_poll",False,"history_gap")
+                    poller.request_published_catchup(group_id)
                     lp_session["ts"] = data["ts"]
                     continue
                 if failed in (2, 3):
@@ -100,28 +109,38 @@ async def run_long_poll(comm_cfg, poller) -> None:
                     logger.info(
                         f"Long Poll session for group {group_id} expired (failed={failed}), reconnecting"
                     )
+                    runtime_status.note(group_id,"long_poll",False)
+                    poller.request_published_catchup(group_id)
                     lp_session = None
+                    await asyncio.sleep(reconnect_delay)
+                    reconnect_delay=min(300,reconnect_delay*2)
                     continue
                 if failed:
-                    logger.error(f"Long Poll unexpected failure for group {group_id}: {data}")
+                    logger.error(f"Long Poll unexpected failure for group {group_id}: code={failed}")
                     lp_session = None
                     await asyncio.sleep(RECONNECT_DELAY_SECONDS)
                     continue
 
-                lp_session["ts"] = data["ts"]
+                next_ts = data["ts"]
                 updates = data.get("updates", [])
+                if not isinstance(updates,list):
+                    raise ValueError("updates not a list")
             except Exception as e:
                 # Valid JSON but the wrong shape (e.g. not a dict, or missing
                 # expected keys) — treat like a network/protocol error.
                 logger.warning(f"Long Poll malformed response for group {group_id}: {e}")
+                runtime_status.note(group_id,"long_poll",False)
                 lp_session = None
                 await asyncio.sleep(RECONNECT_DELAY_SECONDS)
                 continue
 
+            persisted = True
             for update in updates:
-                if update.get("type") != "wall_post_new":
+                if not isinstance(update,dict) or update.get("type") != "wall_post_new":
                     continue
                 post = update.get("object") or {}
+                if not isinstance(post,dict):
+                    continue
                 # wall.get(filter="owner") — the path this replaces — returns only
                 # community-authored published posts. wall_post_new fires for
                 # suggests, postponed posts, and third-party wall posts too; those
@@ -137,7 +156,13 @@ async def run_long_poll(comm_cfg, poller) -> None:
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
-                    logger.error(
-                        f"Failed to handle wall_post_new for group {group_id}: {e}",
-                        exc_info=True,
-                    )
+                    logger.error("Failed to persist wall_post_new for group %s: %s",group_id,type(e).__name__)
+                    persisted = False
+                    break
+            if persisted:
+                lp_session["ts"] = next_ts
+                reconnect_delay=RECONNECT_DELAY_SECONDS
+                runtime_status.note(group_id,"long_poll",True)
+            else:
+                runtime_status.note(group_id,"long_poll",False,"queue_error")
+                await asyncio.sleep(RECONNECT_DELAY_SECONDS)

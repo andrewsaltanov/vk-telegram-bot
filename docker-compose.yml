@@ -1,20 +1,54 @@
-version: "3.9"
+# This bot only makes outbound API requests. No public ports are needed.
+x-runtime: &runtime
+  build: .
+  restart: unless-stopped
+  init: true
+  user: "${BOT_UID:-1000}:${BOT_GID:-1000}"
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
 
 services:
   bot:
-    build: .
+    <<: *runtime
     container_name: vk_tg_bot
-    restart: unless-stopped
     env_file:
       - .env
     volumes:
       - ./data:/app/data
       - ./communities.json:/app/communities.json:ro
     environment:
-      - DB_PATH=/app/data/bot.db
-      - COMMUNITIES_FILE=/app/communities.json
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
+      DB_PATH: /app/data/bot.db
+      COMMUNITIES_FILE: /app/communities.json
+      HEALTH_FILE: /tmp/vk-telegram-bot.health
+    stop_grace_period: 30s
+
+  backup:
+    <<: *runtime
+    container_name: vk_tg_bot_backup
+    depends_on:
+      - bot
+    command: ["python", "/app/scripts/backup.py", "--watch"]
+    environment:
+      DB_PATH: /app/data/bot.db
+      BACKUP_DIR: /app/data/backups
+      BACKUP_INTERVAL_SECONDS: "${BACKUP_INTERVAL_SECONDS:-86400}"
+      BACKUP_KEEP: "${BACKUP_KEEP:-7}"
+    volumes:
+      - ./data:/app/data
+    # The backup service does not run the Telegram bot or receive its secrets.
+    healthcheck:
+      test: ["CMD", "python", "/app/scripts/backup.py", "--check"]
+      interval: 5m
+      timeout: 5s
+      start_period: 3m
+      retries: 3

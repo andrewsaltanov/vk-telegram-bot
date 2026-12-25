@@ -43,17 +43,20 @@ class VKClient:
             ) as resp:
                 data = await resp.json()
         except Exception as e:
-            logger.error(f"VK HTTP error [{method}]: {e}")
+            logger.error("VK HTTP error [%s]: %s",method,type(e).__name__)
             return None
 
         if "error" in data:
             err = data["error"]
             code = err.get("error_code")
             msg = err.get("error_msg", "")
-            if code == 6 or code == 29:
+            if code == 29:
+                logger.error("VK quota exceeded [%s]; pausing until next poll",method)
+                return None
+            if code == 6:
                 # Rate limit — wait and retry with exponential backoff
                 if _retries > 0:
-                    wait = 2 ** (4 - _retries)  # 1s, 2s, 4s
+                    wait = 2 ** (3 - _retries)  # 1s, 2s, 4s
                     logger.warning(
                         f"VK rate limit [{method}] (error {code}), retrying in {wait}s "
                         f"({_retries} retries left)"
@@ -71,7 +74,7 @@ class VKClient:
                     "Get it at https://vkhost.github.io/ with 'wall' + 'groups' scopes."
                 )
             else:
-                logger.error(f"VK API error [{method}]: {code} — {msg}")
+                logger.error("VK API error [%s]: %s",method,code)
             return None
         return data.get("response")
 
@@ -191,24 +194,60 @@ class VKClient:
             return {}
         return post
 
+    async def fetch_lifecycle_sources(self,community_id: int,post_ids: list[int]) -> dict[int,tuple[str,dict|None]]:
+        """One read-only batch; absent items are unknown/unavailable, not proof of deletion.
+
+        Only exact owner/id with explicit `is_deleted` is definitive. A malformed
+        response or VK error yields no observations. Suggested disappearance is
+        interpreted separately by the lifecycle worker.
+        """
+        ids=list(dict.fromkeys(int(i) for i in post_ids if type(i) is int and i>0))[:30]
+        if not ids:
+            return {}
+        result=await self._call('wall.getById',{'posts':','.join(f'-{abs(community_id)}_{i}' for i in ids)},use_user_token=True,_retries=0)
+        if isinstance(result,list):
+            items=result
+        elif isinstance(result,dict) and isinstance(result.get('items'),list):
+            items=result['items']
+        else:
+            return {}
+        observations={i:('missing',None) for i in ids}
+        for item in items:
+            if not isinstance(item,dict) or item.get('owner_id')!=-abs(community_id) or item.get('id') not in observations:
+                continue
+            if item.get('is_deleted') is True or item.get('is_deleted')==1:
+                observations[item['id']]=('deleted',None)
+            elif isinstance(item.get('text'),str):
+                observations[item['id']]=('present',item)
+            else:
+                observations[item['id']]=('unknown',None)
+        return observations
+
     # ── Content extraction ────────────────────────────────────────────────────
 
     @staticmethod
     def extract_post_content(post: dict) -> dict:
         """Extract all relevant content from a VK post."""
-        text = post.get("text", "")
+        text = post.get("text") or ""
+        if not isinstance(text,str):
+            text=str(text)
         photos: List[str] = []
         videos: List[dict] = []
         links: List[str] = []
         docs: List[dict] = []
 
-        for att in post.get("attachments", []):
+        for att in post.get("attachments") or []:
+            if not isinstance(att,dict):
+                continue
             att_type = att.get("type")
+            obj = att.get(att_type) if isinstance(att_type,str) else None
+            if not isinstance(obj,dict):
+                continue
 
             if att_type == "photo":
-                photo = att["photo"]
+                photo = obj
                 sizes = sorted(
-                    photo.get("sizes", []),
+                    [item for item in (photo.get("sizes") or []) if isinstance(item,dict) and item.get("url")],
                     key=lambda s: s.get("width", 0),
                     reverse=True,
                 )
@@ -216,14 +255,13 @@ class VKClient:
                     photos.append(sizes[0]["url"])
 
             elif att_type == "video":
-                video = att["video"]
+                video = obj
                 vid_owner = video.get("owner_id", 0)
                 vid_id = video.get("id", 0)
                 thumb = ""
-                if video.get("image"):
-                    thumb = sorted(
-                        video["image"], key=lambda i: i.get("width", 0), reverse=True
-                    )[0].get("url", "")
+                images=[item for item in (video.get("image") or []) if isinstance(item,dict) and item.get("url")]
+                if images:
+                    thumb = sorted(images,key=lambda i:i.get("width",0),reverse=True)[0].get("url","")
                 videos.append(
                     {
                         "url": f"https://vk.com/video{vid_owner}_{vid_id}",
@@ -233,12 +271,12 @@ class VKClient:
                 )
 
             elif att_type == "link":
-                url = att["link"].get("url", "")
+                url = obj.get("url", "")
                 if url:
                     links.append(url)
 
             elif att_type == "doc":
-                doc = att["doc"]
+                doc = obj
                 doc_url = doc.get("url", "")
                 if doc_url:
                     docs.append({"title": doc.get("title", "Документ"), "url": doc_url})

@@ -5,6 +5,11 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from callbacks import (
+    CalendarCallback,
+    ModerationCallback,
+    EditDraftCallback,
+    PreviewCallback,
+    ResetDraftCallback,
     CancelCustomTimeCallback,
     CancelSchedCallback,
     DelChannelCallback,
@@ -33,40 +38,38 @@ SCHEDULE_OPTIONS = [
 
 
 def _schedule_rows(builder: InlineKeyboardBuilder, post_db_id: int) -> None:
-    """Add schedule time option buttons (4 per row) and a custom-time row."""
-    # Full-width «Сейчас» button first
+    """Low-clutter moderation actions; old callback values remain accepted."""
+    for row in (
+        (
+            ("✅ В очередь", ScheduleCallback(post_db_id=post_db_id, option="next")),
+            ("⚡ Сейчас", ScheduleCallback(post_db_id=post_db_id, option="0")),
+        ),
+        (
+            ("📅 Выбрать время", CalendarCallback(post_db_id=post_db_id)),
+            ("✏️ Редактировать", PreviewCallback(post_db_id=post_db_id)),
+        ),
+        (
+            ("⏭ Пропустить", ModerationCallback(post_db_id=post_db_id, action="skip")),
+            ("❌ Отклонить", ModerationCallback(post_db_id=post_db_id, action="reject")),
+        ),
+    ):
+        builder.row(*(InlineKeyboardButton(text=label, callback_data=data.pack()) for label, data in row))
+
+
+def get_moderation_badge(post_db_id: int, status: str) -> InlineKeyboardMarkup:
+    labels = {"skip": "⏭ Пропущен", "reject": "❌ Отклонён", "defer": "⏳ Отложен"}
+    builder = InlineKeyboardBuilder()
     builder.row(
         InlineKeyboardButton(
-            text="⚡️ Опубликовать сейчас",
-            callback_data=ScheduleCallback(post_db_id=post_db_id, option="0").pack(),
-        )
-    )
-    # Time-grid: 4 per row
-    row: list[InlineKeyboardButton] = []
-    for label, minutes in SCHEDULE_OPTIONS:
-        row.append(
-            InlineKeyboardButton(
-                text=label,
-                callback_data=ScheduleCallback(
-                    post_db_id=post_db_id, option=str(minutes)
-                ).pack(),
-            )
-        )
-        if len(row) == 4:
-            builder.row(*row)
-            row = []
-    if row:
-        builder.row(*row)
-
-    builder.row(
+            text=labels.get(status, "Статус") + " • История",
+            callback_data=ModerationCallback(post_db_id=post_db_id, action="history").pack(),
+        ),
         InlineKeyboardButton(
-            text="🕐 Своё время",
-            callback_data=ScheduleCallback(
-                post_db_id=post_db_id, option="custom"
-            ).pack(),
-        )
+            text="↩️ Вернуть",
+            callback_data=ModerationCallback(post_db_id=post_db_id, action="restore").pack(),
+        ),
     )
-
+    return builder.as_markup()
 
 def get_schedule_keyboard(post_db_id: int) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
@@ -127,6 +130,14 @@ def get_scheduled_badge(
             callback_data=CancelSchedCallback(record_id=record_id).pack(),
         )
         builder.button(
+            text="✏️ Редактировать",
+            callback_data=PreviewCallback(post_db_id=post_db_id).pack(),
+        )
+        builder.button(
+            text="⚡ Сейчас",
+            callback_data=ScheduleCallback(post_db_id=post_db_id, option="0").pack(),
+        )
+        builder.button(
             text="📅 Перенести",
             callback_data=RescheduleCallback(
                 post_db_id=post_db_id, record_id=record_id
@@ -162,5 +173,50 @@ def get_published_notification_keyboard(record_id: int) -> InlineKeyboardMarkup:
     builder.button(
         text="🗑 Удалить из канала",
         callback_data=DelChannelCallback(record_id=record_id).pack(),
+    )
+    return builder.as_markup()
+
+
+def get_preview_keyboard(post_db_id: int, edited: bool) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(
+            text="✏️ Редактировать текст",
+            callback_data=EditDraftCallback(post_db_id=post_db_id).pack(),
+        ),
+    )
+    if edited:
+        builder.row(
+            InlineKeyboardButton(
+                text="↩️ Восстановить оригинал VK",
+                callback_data=ResetDraftCallback(post_db_id=post_db_id).pack(),
+            ),
+        )
+    builder.row(
+        InlineKeyboardButton(
+            text="📅 Выбрать свободный слот",
+            callback_data=CalendarCallback(post_db_id=post_db_id).pack(),
+        ),
+    )
+    return builder.as_markup()
+
+
+def get_calendar_keyboard(
+    post_db_id: int, slots: list[datetime]
+) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    for slot in slots:
+        builder.button(
+            text=slot.strftime("%d.%m %H:%M"),
+            callback_data=ScheduleCallback(
+                post_db_id=post_db_id, option=f"at{int(slot.timestamp())}"
+            ).pack(),
+        )
+    builder.adjust(2)
+    builder.row(
+        InlineKeyboardButton(
+            text="🕐 Своё время",
+            callback_data=ScheduleCallback(post_db_id=post_db_id, option="custom").pack(),
+        )
     )
     return builder.as_markup()

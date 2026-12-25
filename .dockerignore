@@ -1,0 +1,20 @@
+# Only files explicitly required to build the image enter the context.
+**
+!requirements.txt
+!src/
+!src/**
+!scripts/
+!scripts/backup.py
+# Defense in depth if someone places sensitive files under src/ or scripts/.
+**/.env
+**/.env.*
+**/communities*.json
+**/data/
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/*.pem
+**/*.key
+**/__pycache__/
+**/*.py[cod]
+**/.DS_Store

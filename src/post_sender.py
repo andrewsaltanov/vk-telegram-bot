@@ -10,9 +10,11 @@ from typing import List, Optional
 import aiohttp
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from tracked_send import SAFE_REJECTION
 from aiogram.types import BufferedInputFile, InputMediaPhoto
 
 from keyboards import get_manual_post_keyboard
+from vk_hashtags import adapt_vk_service_hashtags
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +23,7 @@ MAX_TEXT = 4096
 
 def _html_len(s: str) -> int:
     """Rendered character count Telegram uses for its limit (strips tags, decodes entities)."""
-    return len(html.unescape(re.sub(r'<[^>]+>', '', s)))
+    return _telegram_units(html.unescape(re.sub(r'<[^>]+>', '', s)))
 
 
 BRAND_LINK = "https://ugnest.com/links"
@@ -61,6 +63,7 @@ async def _retry(coro_fn, max_retries: int = 3):
 # ── Photo download (upload bytes ourselves instead of letting Telegram fetch) ─
 
 PHOTO_DOWNLOAD_TIMEOUT = 20
+MAX_PHOTO_BYTES = 10 * 1024 * 1024
 
 
 async def _download_photos(urls: List[str]) -> List[BufferedInputFile]:
@@ -76,12 +79,20 @@ async def _download_photos(urls: List[str]) -> List[BufferedInputFile]:
         try:
             async with session.get(url) as resp:
                 if resp.status != 200:
-                    logger.warning(f"Photo download got HTTP {resp.status}: {url}")
+                    logger.warning("Photo %s download rejected with HTTP %s",index,resp.status)
                     return None
-                data = await resp.read()
-                return BufferedInputFile(data, filename=f"photo{index}.jpg")
+                if resp.content_length and resp.content_length > MAX_PHOTO_BYTES:
+                    logger.warning("Photo %s exceeds Telegram upload limit",index)
+                    return None
+                data = bytearray()
+                async for chunk in resp.content.iter_chunked(64*1024):
+                    data.extend(chunk)
+                    if len(data)>MAX_PHOTO_BYTES:
+                        logger.warning("Photo %s exceeds Telegram upload limit",index)
+                        return None
+                return BufferedInputFile(bytes(data), filename=f"photo{index}.jpg")
         except Exception as e:
-            logger.warning(f"Could not download photo, skipping: {url} ({e})")
+            logger.warning("Could not download photo %s: %s",index,type(e).__name__)
             return None
 
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=PHOTO_DOWNLOAD_TIMEOUT)) as session:
@@ -109,15 +120,23 @@ def _join(*parts) -> str:
     return SEP.join(p for p in parts if p)
 
 
+def _utf16_prefix_index(text: str, limit: int) -> int:
+    """Largest Python slice index whose UTF-16 budget fits; never split emoji."""
+    used = 0
+    for index, character in enumerate(text):
+        used += 2 if ord(character) > 0xFFFF else 1
+        if used > limit:
+            return index
+    return len(text)
+
+
 def _cut_at_word_boundary(text: str, limit: int) -> int:
-    """Index to slice `text` at for truncation. Prefers the last space at or
-    before `limit` so a word doesn't get split in half; falls back to a hard
-    cut at `limit` if the nearest space is too far back to be worth losing
-    that much text over."""
+    """Prefer a nearby word boundary, with a UTF-16-safe hard-cut fallback."""
     if limit <= 0:
         return 0
-    space = text.rfind(" ", 0, limit)
-    return space if space >= limit - 40 else limit
+    index = _utf16_prefix_index(text,limit)
+    space = text.rfind(" ",0,index)
+    return space if space >= index - 40 and space > 0 else index
 
 
 def build_caption(content: dict, limit: int = MAX_CAPTION, is_suggested: bool = False) -> str:
@@ -164,7 +183,7 @@ def build_caption(content: dict, limit: int = MAX_CAPTION, is_suggested: bool = 
 
     att_str = _build_attachments(content)
 
-    plain_text = content.get("text", "").strip()
+    plain_text = adapt_vk_service_hashtags(content.get("text") or "").strip()
     raw_text = html.escape(plain_text)
     see_more_link = author_link if (is_suggested and author_link) else post_link
     see_more = (
@@ -183,6 +202,8 @@ def build_caption(content: dict, limit: int = MAX_CAPTION, is_suggested: bool = 
     overhead = _html_len(_join(see_more, att_str, footer_short))
     available = limit - overhead - len(SEP) if raw_text else 0
 
+    if overhead > limit:
+        raise ValueError("Attachment metadata exceeds Telegram text limit")
     if available > 30:
         # Truncate unescaped text so slicing doesn't break HTML entities
         cut = _cut_at_word_boundary(plain_text, available - 1)
@@ -217,7 +238,7 @@ def build_channel_caption(
     )
     att_str = _build_attachments(content)
 
-    plain_text = content.get("text", "").strip()
+    plain_text = adapt_vk_service_hashtags(content.get("text") or "").strip()
     raw_text = html.escape(plain_text)
 
     full = _join(raw_text, att_str, footer_full)
@@ -227,6 +248,8 @@ def build_channel_caption(
     overhead = _html_len(_join(COMMENTS_NOTE, att_str, footer_full))
     available = limit - overhead - len(SEP) if raw_text else 0
 
+    if overhead > limit:
+        raise ValueError("Attachment metadata exceeds Telegram text limit")
     if available > 30:
         cut = _cut_at_word_boundary(plain_text, available - 1)
         truncated = html.escape(plain_text[:cut].rstrip()) + "…"
@@ -251,10 +274,11 @@ def build_continuation_messages(remainder_text: str, limit: int = MAX_TEXT) -> L
         return [brand]
 
     raw_chunks: List[str] = []
-    while len(text) > limit:
-        cut = text.rfind(" ", 0, limit)
-        if cut < limit // 2:
-            cut = limit
+    while _telegram_units(text) > limit:
+        hard_cut = _utf16_prefix_index(text, limit)
+        cut = text.rfind(" ", 0, hard_cut)
+        if cut < hard_cut // 2:
+            cut = hard_cut
         raw_chunks.append(text[:cut].strip())
         text = text[cut:].strip()
     raw_chunks.append(text)
@@ -286,7 +310,7 @@ async def send_vk_post_to_topic(
     is_oversized = False
     if photos:
         full_caption = build_caption(content, limit=999_999, is_suggested=is_suggested)
-        is_oversized = len(full_caption) > MAX_CAPTION
+        is_oversized = _html_len(full_caption) > MAX_CAPTION
 
     try:
         if is_oversized:
@@ -303,15 +327,24 @@ async def send_vk_post_to_topic(
                 files = await _download_photos(media_urls)
                 if files:
                     try:
-                        media = [InputMediaPhoto(media=f) for f in files]
-                        msgs = await _retry(lambda: bot.send_media_group(
-                            chat_id=chat_id,
-                            media=media,
-                            message_thread_id=thread_id,
-                        ))
-                        message_ids.extend(m.message_id for m in msgs)
-                        album_anchor_id = msgs[0].message_id
-                    except Exception as album_err:
+                        if len(files) == 1:
+                            msg = await _retry(lambda: bot.send_photo(
+                                chat_id=chat_id, photo=files[0], message_thread_id=thread_id,
+                            ))
+                            message_ids.append(msg.message_id)
+                            album_anchor_id = msg.message_id
+                        else:
+                            media = [InputMediaPhoto(media=f) for f in files]
+                            msgs = await _retry(lambda: bot.send_media_group(
+                                chat_id=chat_id,
+                                media=media,
+                                message_thread_id=thread_id,
+                            ))
+                            message_ids.extend(m.message_id for m in msgs)
+                            album_anchor_id = msgs[0].message_id
+                    except SAFE_REJECTION as album_err:
+                        if isinstance(album_err, TelegramBadRequest) and 'thread' in str(album_err).lower():
+                            raise
                         # Don't lose the post over a failed album — still send the text below.
                         logger.warning(f"Could not send album for topic {thread_id}, skipping photos: {album_err}")
                 else:
@@ -388,7 +421,11 @@ async def send_vk_post_to_topic(
                             ))
                             message_ids.insert(0, btn_msg.message_id)
                     photos_sent = True
-                except Exception as photo_err:
+                except SAFE_REJECTION as photo_err:
+                    if isinstance(photo_err, TelegramBadRequest) and 'thread' in str(photo_err).lower():
+                        raise
+                    if message_ids:
+                        raise  # album already sent; do not fall back and duplicate it
                     # Fall back to text-only so the post (and a link back to VK for the
                     # photos) isn't lost entirely.
                     logger.warning(
@@ -436,114 +473,139 @@ async def send_vk_post_to_topic(
                 disable_web_page_preview=True,
             ))
             message_ids.append(msg.message_id)
-    except TelegramBadRequest as e:
-        if "thread" in str(e).lower():
-            raise  # caller handles missing topic
-        logger.error(f"Error sending post to topic {thread_id}: {e}")
     except Exception as e:
-        logger.error(f"Error sending post to topic {thread_id}: {e}")
+        logger.error("Error sending post to topic %s: %s", thread_id, type(e).__name__)
+        raise
 
     return message_ids
 
 
-# ── Send to channel (called by APScheduler job) ───────────────────────────────
+# ── One shared renderer/sender for channel publication and moderator preview ──
 
-async def send_post_to_channel(
+def _telegram_units(text: str) -> int:
+    """Conservative Telegram character budget (UTF-16 units, no split surrogate)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _rendered_units(html_text: str) -> int:
+    return _telegram_units(html.unescape(re.sub(r"<[^>]+>", "", html_text)))
+
+
+async def _send_publication(
     bot: Bot,
-    channel_id: int,
+    chat_id: int,
     content: dict,
     is_suggested: bool = False,
+    *,
+    message_thread_id: int | None = None,
+    report_keyboard=None, subscriber_layout: dict | None = None, preview: bool = False,
 ) -> tuple[List[int], Optional[str], bool]:
-    """
-    Returns (message_ids, continuation_text, photos_failed). continuation_text
-    is set when a post's text still doesn't fit even the standalone text
-    message (>4096 chars, rare) — the caller is expected to post it as a
-    channel comment (see channel_comments.py).
-    photos_failed is True when the post had photos but they could not be sent
-    and the post fell back to a text-only message.
+    """Shared delivery path. Only the destination differs between real and preview.
 
-    When a photo post's text doesn't fit a 1024-char caption, photos are sent
-    as a bare album and the full text follows as its own reply message (up to
-    4096 chars — the text-message limit, not the tighter caption limit),
-    wrapped in a collapsible <blockquote expandable> so it doesn't dominate
-    the channel feed. Short posts keep the single photo+caption message.
+    Returns the existing (IDs, legacy continuation, photo failures) tuple.
+    Suggested-post overflow returns an untruncated remainder for the existing
+    linked-discussion worker. Published-wall overflow keeps the original VK link.
     """
-    photos = content.get("photos", [])
+    destination = {"chat_id":chat_id}
+    if message_thread_id not in (None,1):
+        destination["message_thread_id"] = message_thread_id
+    photos = content.get("photos",[]) or []
     message_ids: List[int] = []
-    continuation: Optional[str] = None
     photos_failed = False
-    split_body = False  # True once photos were sent without a caption
+    photos_sent = False
+    album_anchor_id: Optional[int] = None
+    album_multiple = False
 
+    # Render before sending any media; a formatting error cannot leave a
+    # partially sent album. The same layout is used by both destinations.
+    full_html, _ = build_channel_caption(content,999_999,is_suggested)
+    body, body_remainder = build_channel_caption(content,MAX_TEXT,is_suggested)
+    fits_as_caption = _rendered_units(full_html) <= MAX_CAPTION
+    caption = full_html if fits_as_caption else None
+    continuation = None
     try:
-        photos_sent = False
-        album_anchor_id: Optional[int] = None
         if photos:
-            full_untruncated, _ = build_channel_caption(
-                content, limit=999_999, is_suggested=is_suggested
-            )
-            fits_as_caption = _html_len(full_untruncated) <= MAX_CAPTION
-            caption: Optional[str] = None
-            if fits_as_caption:
-                caption, continuation = build_channel_caption(
-                    content, limit=MAX_CAPTION, is_suggested=is_suggested
-                )
-
             files = await _download_photos(photos[:10])
             if files:
                 try:
-                    if len(files) == 1:
-                        msg = await _retry(lambda: bot.send_photo(
-                            chat_id=channel_id,
-                            photo=files[0],
-                            caption=caption,
+                    if len(files)==1:
+                        msg=await _retry(lambda: bot.send_photo(
+                            **destination,photo=files[0],caption=caption,
                             parse_mode="HTML" if caption else None,
+                            **({"reply_markup":report_keyboard} if caption and report_keyboard else {}),
                         ))
                         message_ids.append(msg.message_id)
-                        album_anchor_id = msg.message_id
+                        album_anchor_id=msg.message_id
+                        if caption and report_keyboard and subscriber_layout is not None and not preview:
+                            subscriber_layout["report_anchor_id"]=msg.message_id
                     else:
-                        # Album — caption (if any) on first photo
-                        media = [InputMediaPhoto(media=f) for f in files]
+                        media=[InputMediaPhoto(media=f) for f in files]
                         if caption:
-                            media[0].caption = caption
-                            media[0].parse_mode = "HTML"
-                        msgs = await _retry(lambda: bot.send_media_group(
-                            chat_id=channel_id,
-                            media=media,
-                        ))
+                            media[0].caption=caption
+                            media[0].parse_mode="HTML"
+                        msgs=await _retry(lambda: bot.send_media_group(**destination,media=media))
                         message_ids.extend(m.message_id for m in msgs)
-                        album_anchor_id = msgs[0].message_id
-                    photos_sent = True
-                    split_body = not fits_as_caption
-                except Exception as photo_err:
-                    # Fall back to text-only rather than silently losing a paid
-                    # channel publication.
-                    logger.warning(
-                        f"Could not send photo(s) to channel {channel_id}, falling back to text-only: {photo_err}"
-                    )
-                    message_ids.clear()
-                    continuation = None  # this caption/continuation pair never got sent
-                    photos_failed = True
+                        album_anchor_id=msgs[0].message_id
+                        album_multiple=True
+                    photos_sent=True
+                    photos_failed=len(files)<min(len(photos),10)
+                except SAFE_REJECTION as exc:
+                    if message_ids:
+                        raise
+                    # Definitive rejection before any successful receipt:
+                    # retain full text rather than silently dropping the ad.
+                    logger.warning("Photo publication rejected; falling back to text: %s",type(exc).__name__)
+                    photos_failed=True
             else:
-                logger.warning(f"Could not download any photos for channel {channel_id}, falling back to text-only")
-                continuation = None
-                photos_failed = True
-
-        if not photos or not photos_sent or split_body:
-            text_caption, continuation = build_channel_caption(
-                content, limit=MAX_TEXT, is_suggested=is_suggested
-            )
-            if split_body:
-                text_caption = f"<blockquote expandable>{text_caption}</blockquote>"
-            msg = await _retry(lambda: bot.send_message(
-                chat_id=channel_id,
-                text=text_caption,
-                parse_mode="HTML",
-                disable_web_page_preview=True,
-                reply_to_message_id=album_anchor_id if split_body else None,
+                photos_failed=True
+        if not photos_sent or not fits_as_caption:
+            # Exactly the historical policy: bare album + a single expandable
+            # body. Suggestions use linked comments for any remaining text;
+            # published VK posts retain the link to their full wall original.
+            rendered=f"<blockquote expandable>{body}</blockquote>" if photos_sent else body
+            msg=await _retry(lambda: bot.send_message(
+                **destination,text=rendered,parse_mode="HTML",
+                disable_web_page_preview=True,reply_to_message_id=album_anchor_id,
+                **({"reply_markup":report_keyboard} if report_keyboard else {}),
             ))
             message_ids.append(msg.message_id)
-    except Exception as e:
-        logger.error(f"Error sending post to channel {channel_id}: {e}")
+            if report_keyboard and subscriber_layout is not None and not preview:
+                subscriber_layout["report_anchor_id"]=msg.message_id
+            continuation=body_remainder
+        elif album_multiple and report_keyboard:
+            if preview:
+                msg=await bot.send_message(**destination,text="Обратная связь по объявлению",
+                    reply_to_message_id=album_anchor_id,disable_notification=True,reply_markup=report_keyboard)
+                message_ids.append(msg.message_id)
+            elif subscriber_layout is not None:
+                subscriber_layout["companion_needed"]=True
+    except Exception as exc:
+        # Do not log full request objects, tokens, or author content.
+        logger.error("Publication payload failed in destination %s: %s",chat_id,type(exc).__name__)
         raise
+    return message_ids,continuation,photos_failed
 
-    return message_ids, continuation, photos_failed
+
+async def send_post_to_channel(
+    bot: Bot,channel_id: int,content: dict,is_suggested: bool=False,
+    *, report_keyboard=None, subscriber_layout: dict | None=None,
+) -> tuple[List[int],Optional[str],bool]:
+    """Production channel sender; scheduler contract unchanged."""
+    return await _send_publication(bot,channel_id,content,is_suggested,
+        report_keyboard=report_keyboard,subscriber_layout=subscriber_layout)
+
+
+async def send_channel_preview(
+    bot: Bot,moderation_group_id: int,content: dict,is_suggested: bool=False,
+    *,message_thread_id: int | None=None,report_keyboard=None,
+) -> tuple[List[int],Optional[str],bool]:
+    """Render the identical channel payload in the configured moderation group.
+
+    No scheduling, VK write, channel send, delivery tracking or publication
+    history update is performed here. The caller must pass the configured group
+    ID, never a publication channel ID.
+    """
+    return await _send_publication(
+        bot,moderation_group_id,content,is_suggested,message_thread_id=message_thread_id,
+        report_keyboard=report_keyboard,preview=True,
+    )
