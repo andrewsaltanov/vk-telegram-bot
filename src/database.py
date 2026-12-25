@@ -1046,7 +1046,8 @@ class Database:
 
     async def get_channel_schedule(self,channel_id: int,start_ts: int,end_ts: int):
         async with self._read(
-            """SELECT s.*,p.tg_topic_id,p.tg_message_id,p.community_id,p.moderation_status,p.override_text
+            """SELECT s.*,p.tg_topic_id,p.tg_message_id,p.community_id,p.moderation_status,p.override_text,
+                      p.post_type,p.source_deleted,p.delivery_status AS source_delivery_status
                FROM scheduled_channel_posts s JOIN posts p ON p.id=s.post_id
                WHERE s.channel_id=? AND s.schedule_time>=? AND s.schedule_time<? AND s.status<>'cancelled'
                ORDER BY s.schedule_time,s.id""",

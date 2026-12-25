@@ -95,6 +95,30 @@ class ModeratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Сегодня"," ".join(b.text for row in markup.inline_keyboard for b in row))
         self.assertIn("Завтра"," ".join(b.text for row in markup.inline_keyboard for b in row))
 
+    async def test_board_links_active_posts_to_moderation_and_sent_to_channel(self):
+        db=db_fake();now=int(time.time())
+        common={"schedule_time":now,"community_id":5,"channel_id":-100123,"post_type":"published","source_delivery_status":"sent","source_deleted":0,"content_json":'{"text":"Квартира < 30 & уютная"}'}
+        db.get_channel_schedule.return_value=[
+            {**common,"id":1,"status":"pending","tg_topic_id":14,"tg_message_id":1234},
+            {**common,"id":2,"status":"pending","post_type":"suggested","tg_topic_id":15,"tg_message_id":1235},
+            {**common,"id":3,"status":"sent","tg_topic_id":14,"tg_message_id":1236,"channel_message_id":9876},
+            {**common,"id":4,"status":"sent","channel_message_id":None,"channel_message_ids":"[9877,9878]"},
+            {**common,"id":5,"status":"pending","tg_topic_id":669,"tg_message_id":1237},
+            {**common,"id":6,"status":"sent","channel_message_id":9879,"lifecycle_status":"removed"},
+            {**common,"id":7,"status":"pending","tg_topic_id":14,"tg_message_id":1238,"source_deleted":1},
+            {**common,"id":8,"status":"sent","channel_message_ids":"broken"},
+        ]
+        body,markup,_=await render_board(db,config(),COMMUNITY)
+        self.assertIn('href="https://t.me/c/1234567890/14/1234"',body)
+        self.assertIn('href="https://t.me/c/1234567890/15/1235"',body)
+        self.assertIn('href="https://t.me/c/123/9876"',body)
+        self.assertIn('href="https://t.me/c/123/9877"',body)
+        self.assertNotIn('/14/1236',body);self.assertNotIn('/669/1237',body)
+        self.assertNotIn('/123/9879',body);self.assertNotIn('/14/1238',body)
+        self.assertEqual(body.count('href="https://t.me/c/'),4)
+        self.assertIn('Квартира &lt; 30 &amp; уютная',body)
+        self.assertEqual(sum('Открыть' in b.text for row in markup.inline_keyboard for b in row),8)
+
     async def test_plan_preview_does_not_apply_and_confirm_owner_once(self):
         db=db_fake(); message=msg()
         now=int(time.time())

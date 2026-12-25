@@ -45,6 +45,50 @@ def remember_board_view(community_id: int, topic_id: int, day: int, page: int):
     _views[(community_id, topic_id)] = (day, page)
 
 
+def _internal_chat_path(chat_id):
+    value=str(chat_id)
+    return value[4:] if value.startswith("-100") and value[4:].isdigit() and int(value[4:])>0 else None
+
+
+def _positive_id(value):
+    return type(value) is int and value>0
+
+
+def _schedule_row_link(row, community, config):
+    """Use only confirmed receipt IDs and current channel/topic bindings.
+
+    Archived/deleted or incomplete rows keep their original readable labels.
+    No links to a stale test topic, an unconfirmed channel send, or a removed ad.
+    """
+    if row.get("community_id")!=community.get("vk_id") or row.get("channel_id")!=community.get("channel_id"):
+        return None
+    if row.get("status")=="sent":
+        if row.get("lifecycle_status") in ("removed","unavailable"):
+            return None
+        chat=_internal_chat_path(row.get("channel_id"))
+        mid=row.get("channel_message_id")
+        if not _positive_id(mid):
+            try:
+                ids=json.loads(row.get("channel_message_ids") or "[]")
+                mid=ids[0] if isinstance(ids,list) and ids else None
+            except (TypeError,ValueError):mid=None
+        return f"https://t.me/c/{chat}/{mid}" if chat and _positive_id(mid) else None
+    if row.get("status") not in ("pending","processing","sending","failed","uncertain"):
+        return None
+    if row.get("source_deleted") or row.get("source_delivery_status")!="sent":
+        return None
+    if getattr(config,"BOOTSTRAP_FROM","") and (not _positive_id(row.get("post_id")) or row["post_id"]<1000000000):
+        return None
+    field={"published":"published_topic_id","suggested":"suggested_topic_id"}.get(row.get("post_type"))
+    topic=row.get("tg_topic_id");mid=row.get("tg_message_id")
+    if (not field or topic!=community.get(field) or not _positive_id(topic) or not _positive_id(mid)):
+        return None
+    chat=_internal_chat_path(getattr(config,"GROUP_ID",None))
+    if not chat:return None
+    path=f"{topic}/{mid}" if topic!=mid else str(mid)
+    return f"https://t.me/c/{chat}/{path}"
+
+
 async def render_board(db, config, community: dict, day: int = 0, page: int = 0):
     """Render a bounded page, always re-reading live DB state."""
     day = 1 if day == 1 else 0
@@ -90,7 +134,10 @@ async def render_board(db, config, community: dict, day: int = 0, page: int = 0)
             preview = " ".join(preview.split())[:55]
         except (ValueError, TypeError, AttributeError):
             preview = ""
-        lines.append(f"{t} · {status} · #{row['id']}" + (f" — {html.escape(preview)}" if preview else ""))
+        label=f"#{row['id']}"+(f" — {html.escape(preview)}" if preview else "")
+        link=_schedule_row_link(row,community,config)
+        if link:label=f'<a href="{link}">{label}</a>'
+        lines.append(f"{t} · {status} · {label}")
         builder.row(InlineKeyboardButton(
             text=f"{t} · #{row['id']} • Открыть",
             callback_data=QueueActionCallback(record_id=row["id"],action="open").pack(),
