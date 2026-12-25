@@ -139,346 +139,155 @@ def _cut_at_word_boundary(text: str, limit: int) -> int:
     return space if space >= index - 40 and space > 0 else index
 
 
-def build_caption(content: dict, limit: int = MAX_CAPTION, is_suggested: bool = False) -> str:
-    """
-    Build a Telegram HTML caption for a VK post.
-
-    For suggested posts: footer shows a link to the author's VK page instead of 📌 Оригинал в VK.
-    For regular (published) posts: footer shows 📌 Оригинал в VK, plus 👤 a link
-    to the author when they're an identifiable person (not just the community
-    itself) — so readers know who to contact.
-    If text fits:   text + attachments + footer + brand
-    If truncated:   text… + 🔍 Полный пост... + attachments + brand
-                    (footer link omitted — 🔍 already links to the post)
-
-    The 🔍 "see more" link for suggested posts points at the author's profile
-    rather than post_link: post_link is the post's URL in VK's suggestion
-    queue, which stops resolving as soon as the post leaves that queue
-    (approved or withdrawn) — often within minutes.
-    """
-    post_link = content.get("post_link", "")
-    author_link = content.get("author_link", "")
-    # get_author_link() falls back to the community's own page when the post
-    # has no identifiable individual author — only a "vk.com/id..." link is a
-    # real person worth surfacing separately from the community/post link.
-    author_is_person = author_link.startswith("https://vk.com/id")
-
-    brand = f'<a href="{html.escape(BRAND_LINK)}">{html.escape(BRAND_TEXT)}</a>'
-
-    # footer_full: for suggested posts — link to author's profile; otherwise — link to original post
+def _caption_parts(content: dict, is_suggested: bool):
+    """Keep the source/contact footer and author text separate from layout."""
+    post_link=content.get("post_link", "")
+    author_link=content.get("author_link", "")
+    brand=f'<a href="{html.escape(BRAND_LINK)}">{html.escape(BRAND_TEXT)}</a>'
     if is_suggested and author_link:
-        footer_full = f'👤 <a href="{html.escape(author_link)}">Ссылка на автора поста в VK</a>\n\n{brand}'
+        footer=f'👤 <a href="{html.escape(author_link)}">Ссылка на автора поста в VK</a>\n\n{brand}'
     elif post_link:
-        author_line = (
-            f'👤 <a href="{html.escape(author_link)}">Автор поста в VK</a>\n'
-            if author_is_person
-            else ""
-        )
-        footer_full = f'{author_line}📌 <a href="{html.escape(post_link)}">Оригинал в VK</a>\n\n{brand}'
+        author_line=(f'👤 <a href="{html.escape(author_link)}">Автор поста в VK</a>\n'
+                     if author_link.startswith("https://vk.com/id") else "")
+        footer=f'{author_line}📌 <a href="{html.escape(post_link)}">Оригинал в VK</a>\n\n{brand}'
     else:
-        footer_full = brand
+        footer=brand
+    return adapt_vk_service_hashtags(content.get("text") or ""),_build_attachments(content),footer
 
-    # footer_short omits the link when 🔍 already links there (used when text is truncated)
-    footer_short = brand
 
-    att_str = _build_attachments(content)
-
-    plain_text = adapt_vk_service_hashtags(content.get("text") or "").strip()
-    raw_text = html.escape(plain_text)
-    see_more_link = author_link if (is_suggested and author_link) else post_link
-    see_more = (
-        f'🔍 <a href="{html.escape(see_more_link)}">Полный пост смотрите на стене в VK</a>'
-        if see_more_link
-        else "🔍 Полный пост смотрите на стене в VK"
-    )
-
-    # Try full text first (no truncation).
-    # Use rendered length (Telegram counts after HTML parsing, not raw bytes).
-    full = _join(raw_text, att_str, footer_full)
-    if _html_len(full) <= limit:
-        return full
-
-    # Text is truncated — use footer_short (no 📌, since 🔍 already has the link)
-    overhead = _html_len(_join(see_more, att_str, footer_short))
-    available = limit - overhead - len(SEP) if raw_text else 0
-
-    if overhead > limit:
+def _split_caption(content,limit,is_suggested,note=COMMENTS_NOTE):
+    text,attachments,footer=_caption_parts(content,is_suggested)
+    full=_join(html.escape(text),attachments,footer)
+    if _rendered_units(full)<=limit:
+        return full,None
+    tail=_join(note,attachments,footer)
+    overhead=_rendered_units(tail)
+    if overhead>limit:
         raise ValueError("Attachment metadata exceeds Telegram text limit")
-    if available > 30:
-        # Truncate unescaped text so slicing doesn't break HTML entities
-        cut = _cut_at_word_boundary(plain_text, available - 1)
-        truncated = html.escape(plain_text[:cut].rstrip()) + "…"
-        return _join(truncated, see_more, att_str, footer_short)
-
-    # No room for text at all — just show see_more
-    return _join(see_more, att_str, footer_short)
+    available=limit-overhead-_telegram_units(SEP+"…")
+    cut=_cut_at_word_boundary(text,available) if available>0 else 0
+    # Do NOT strip either side of the split: every character of the author's
+    # adapted text belongs to precisely one part, including boundary whitespace.
+    prefix=html.escape(text[:cut])+"…" if cut else ""
+    return _join(prefix,tail),text[cut:] or None
 
 
-def build_channel_caption(
-    content: dict, limit: int, is_suggested: bool
-) -> tuple[str, Optional[str]]:
-    """
-    Caption for the public channel post. For suggested posts whose text
-    doesn't fit `limit`, drops the VK "see more" link — post_link (the
-    suggestion-queue URL) is dead by the time this is published — but keeps
-    the author-contact footer (people need a way to reach the author about
-    the listing), and returns the untruncated remainder so the caller can
-    post it as a channel comment instead. Everything else behaves exactly
-    like build_caption().
-    """
-    if not is_suggested:
-        return build_caption(content, limit=limit, is_suggested=is_suggested), None
+def build_caption(content: dict, limit: int = MAX_CAPTION, is_suggested: bool = False) -> str:
+    """Compatibility helper; complete moderation delivery uses _split_caption."""
+    return _split_caption(content,limit,is_suggested)[0]
 
-    brand = f'<a href="{html.escape(BRAND_LINK)}">{html.escape(BRAND_TEXT)}</a>'
-    author_link = content.get("author_link", "")
-    footer_full = (
-        f'👤 <a href="{html.escape(author_link)}">Ссылка на автора поста в VK</a>\n\n{brand}'
-        if author_link
-        else brand
-    )
-    att_str = _build_attachments(content)
 
-    plain_text = adapt_vk_service_hashtags(content.get("text") or "").strip()
-    raw_text = html.escape(plain_text)
+def build_channel_caption(content: dict, limit: int, is_suggested: bool) -> tuple[str, Optional[str]]:
+    """Both VK lanes retain exact overflow for the linked discussion."""
+    return _split_caption(content,limit,is_suggested)
 
-    full = _join(raw_text, att_str, footer_full)
-    if _html_len(full) <= limit:
-        return full, None
 
-    overhead = _html_len(_join(COMMENTS_NOTE, att_str, footer_full))
-    available = limit - overhead - len(SEP) if raw_text else 0
-
-    if overhead > limit:
-        raise ValueError("Attachment metadata exceeds Telegram text limit")
-    if available > 30:
-        cut = _cut_at_word_boundary(plain_text, available - 1)
-        truncated = html.escape(plain_text[:cut].rstrip()) + "…"
-        caption = _join(truncated, COMMENTS_NOTE, att_str, footer_full)
-        remainder = plain_text[cut:].strip()
-    else:
-        caption = _join(COMMENTS_NOTE, att_str, footer_full)
-        remainder = plain_text
-
-    return caption, (remainder or None)
+def _split_plain(text: str,limit: int) -> List[str]:
+    chunks=[]
+    while text:
+        cut=_cut_at_word_boundary(text,limit) if _telegram_units(text)>limit else len(text)
+        if cut<=0:
+            raise ValueError("Invalid Telegram text budget")
+        chunks.append(text[:cut]); text=text[cut:]
+    return chunks
 
 
 def build_continuation_messages(remainder_text: str, limit: int = MAX_TEXT) -> List[str]:
-    """
-    Split the untruncated remainder of a post into <=`limit`-char HTML
-    messages for posting as channel comments. The brand link is appended to
-    the last chunk (its own message if it doesn't fit alongside the text).
-    """
-    text = remainder_text.strip()
-    brand = f'<a href="{html.escape(BRAND_LINK)}">{html.escape(BRAND_TEXT)}</a>'
-    if not text:
+    """Lossless UTF-16-safe chunks for both lanes; author text never trimmed."""
+    brand=f'<a href="{html.escape(BRAND_LINK)}">{html.escape(BRAND_TEXT)}</a>'
+    messages=[html.escape(c) for c in _split_plain(remainder_text,limit)]
+    if not messages:
         return [brand]
-
-    raw_chunks: List[str] = []
-    while _telegram_units(text) > limit:
-        hard_cut = _utf16_prefix_index(text, limit)
-        cut = text.rfind(" ", 0, hard_cut)
-        if cut < hard_cut // 2:
-            cut = hard_cut
-        raw_chunks.append(text[:cut].strip())
-        text = text[cut:].strip()
-    raw_chunks.append(text)
-
-    messages = [html.escape(c) for c in raw_chunks]
-    if _html_len(messages[-1]) + _html_len(SEP + brand) <= limit:
-        messages[-1] = _join(messages[-1], brand)
+    if _rendered_units(messages[-1])+_rendered_units(SEP+brand)<=limit:
+        messages[-1]=_join(messages[-1],brand)
     else:
         messages.append(brand)
     return messages
 
 
-# ── Send to group topic (preview + schedule buttons) ─────────────────────────
+def build_legacy_continuation_messages(remainder_text: str, limit: int = MAX_TEXT) -> List[str]:
+    """Keep chunk indexes stable for continuations persisted by old releases."""
+    text=remainder_text.strip()
+    brand=f'<a href="{html.escape(BRAND_LINK)}">{html.escape(BRAND_TEXT)}</a>'
+    if not text:
+        return [brand]
+    chunks=[]
+    while _telegram_units(text)>limit:
+        hard_cut=_utf16_prefix_index(text,limit)
+        cut=text.rfind(" ",0,hard_cut)
+        if cut<hard_cut//2:
+            cut=hard_cut
+        chunks.append(text[:cut].strip()); text=text[cut:].strip()
+    chunks.append(text)
+    messages=[html.escape(c) for c in chunks]
+    if _html_len(messages[-1])+_html_len(SEP+brand)<=limit:
+        messages[-1]=_join(messages[-1],brand)
+    else:
+        messages.append(brand)
+    return messages
 
-async def send_vk_post_to_topic(
-    bot: Bot,
-    chat_id: int,
-    thread_id: int,
-    content: dict,
-    keyboard=None,
-    is_suggested: bool = False,
-    post_db_id: int = 0,
-) -> List[int]:
-    photos = content.get("photos", [])
-    message_ids: List[int] = []
 
-    # Detect if the full text doesn't fit in the photo caption limit (1024 chars).
-    # If so, we send media as a separate album and the full text as a text message.
-    is_oversized = False
-    if photos:
-        full_caption = build_caption(content, limit=999_999, is_suggested=is_suggested)
-        is_oversized = _html_len(full_caption) > MAX_CAPTION
-
+async def send_vk_post_to_topic(bot: Bot,chat_id: int,thread_id: int,content: dict,
+                                keyboard=None,is_suggested: bool=False,post_db_id: int=0) -> List[int]:
+    """Complete source preview, with the original moderation controls."""
+    destination=dict(chat_id=chat_id,message_thread_id=thread_id)
+    photos=content.get("photos",[]) or []
+    full,_=build_channel_caption(content,999999,is_suggested)
+    short=_rendered_units(full)<=MAX_CAPTION
+    body,remainder=_split_caption(content,MAX_TEXT,is_suggested,note="💬 Продолжение ниже")
+    ids=[]; anchor=None; controls=None; photos_sent=False; photos_failed=False
     try:
-        if is_oversized:
-            # ── Oversized post: album + full text + manual-posting warning ──
-
-            # 1. Collect all media: photos + video thumbnails
-            media_urls = list(photos[:10])
-            for vid in content.get("videos", []):
-                if vid.get("thumb") and len(media_urls) < 10:
-                    media_urls.append(vid["thumb"])
-
-            album_anchor_id: int | None = None
-            if media_urls:
-                files = await _download_photos(media_urls)
-                if files:
-                    try:
-                        if len(files) == 1:
-                            msg = await _retry(lambda: bot.send_photo(
-                                chat_id=chat_id, photo=files[0], message_thread_id=thread_id,
-                            ))
-                            message_ids.append(msg.message_id)
-                            album_anchor_id = msg.message_id
-                        else:
-                            media = [InputMediaPhoto(media=f) for f in files]
-                            msgs = await _retry(lambda: bot.send_media_group(
-                                chat_id=chat_id,
-                                media=media,
-                                message_thread_id=thread_id,
-                            ))
-                            message_ids.extend(m.message_id for m in msgs)
-                            album_anchor_id = msgs[0].message_id
-                    except SAFE_REJECTION as album_err:
-                        if isinstance(album_err, TelegramBadRequest) and 'thread' in str(album_err).lower():
-                            raise
-                        # Don't lose the post over a failed album — still send the text below.
-                        logger.warning(f"Could not send album for topic {thread_id}, skipping photos: {album_err}")
-                else:
-                    logger.warning(f"Could not download any photos for topic {thread_id}, skipping photos")
-
-            # 2. Full text as separate message (up to 4096 chars, not truncated in caption)
-            text_caption = build_caption(content, limit=MAX_TEXT, is_suggested=is_suggested)
-            text_kwargs = dict(
-                chat_id=chat_id,
-                text=text_caption,
-                parse_mode="HTML",
-                message_thread_id=thread_id,
-                disable_web_page_preview=True,
-            )
-            if album_anchor_id:
-                text_kwargs["reply_to_message_id"] = album_anchor_id
-            text_msg = await _retry(lambda: bot.send_message(**text_kwargs))
-            message_ids.append(text_msg.message_id)
-
-            # 3. Keyboard with manual-posting warning
-            # For oversized posts use a dedicated keyboard that includes "Размещён вручную" button
-            oversized_keyboard = get_manual_post_keyboard(post_db_id) if post_db_id else keyboard
-            if oversized_keyboard:
-                btn_msg = await _retry(lambda: bot.send_message(
-                    chat_id=chat_id,
-                    text=(
-                        "⚠️ <b>Текст длиннее лимита подписи Telegram.</b>\n"
-                        "При планировании через кнопки он будет автоматически "
-                        "сокращён (со ссылкой на продолжение), либо разместите "
-                        "вручную.\n\n"
-                        "📋 Действия с постом:"
-                    ),
-                    parse_mode="HTML",
-                    message_thread_id=thread_id,
-                    reply_markup=oversized_keyboard,
-                    reply_to_message_id=text_msg.message_id,
-                ))
-                message_ids.insert(0, btn_msg.message_id)
-
-        elif photos:
-            # ── Normal photo post ──
-            caption = build_caption(content, limit=MAX_CAPTION, is_suggested=is_suggested)
-            photos_sent = False
-            files = await _download_photos(photos[:10])
+        if photos:
+            files=await _download_photos(photos[:10])
+            photos_failed=len(files)<min(len(photos),10)
+            if photos_failed and keyboard and post_db_id:
+                keyboard=get_manual_post_keyboard(post_db_id)
             if files:
                 try:
-                    if len(files) == 1:
-                        msg = await _retry(lambda: bot.send_photo(
-                            chat_id=chat_id,
-                            photo=files[0],
-                            caption=caption,
-                            parse_mode="HTML",
-                            message_thread_id=thread_id,
-                            reply_markup=keyboard,
-                        ))
-                        message_ids.append(msg.message_id)
+                    if len(files)==1:
+                        msg=await _retry(lambda:bot.send_photo(**destination,photo=files[0],
+                            caption=full if short else None,parse_mode="HTML" if short else None,
+                            **({"reply_markup":keyboard} if short and keyboard else {})))
+                        ids.append(msg.message_id); anchor=msg.message_id
+                        if short and keyboard: controls=anchor
                     else:
-                        # Modern aiogram Telegram models are immutable; build
-                        # the first photo with its caption in the constructor.
-                        media = [InputMediaPhoto(media=f, caption=caption, parse_mode="HTML") if i==0
-                                 else InputMediaPhoto(media=f) for i,f in enumerate(files)]
-                        msgs = await _retry(lambda: bot.send_media_group(
-                            chat_id=chat_id,
-                            media=media,
-                            message_thread_id=thread_id,
-                        ))
-                        message_ids.extend(m.message_id for m in msgs)
-                        if keyboard:
-                            btn_msg = await _retry(lambda: bot.send_message(
-                                chat_id=chat_id,
-                                text="📋 Действия с постом:",
-                                message_thread_id=thread_id,
-                                reply_markup=keyboard,
-                                reply_to_message_id=msgs[0].message_id,
-                            ))
-                            message_ids.insert(0, btn_msg.message_id)
-                    photos_sent = True
-                except SAFE_REJECTION as photo_err:
-                    if isinstance(photo_err, TelegramBadRequest) and 'thread' in str(photo_err).lower():
+                        media=[InputMediaPhoto(media=f,caption=full,parse_mode="HTML") if i==0 and short
+                               else InputMediaPhoto(media=f) for i,f in enumerate(files)]
+                        msgs=await _retry(lambda:bot.send_media_group(**destination,media=media))
+                        ids.extend(m.message_id for m in msgs); anchor=msgs[0].message_id
+                    photos_sent=True
+                except SAFE_REJECTION as exc:
+                    if ids or isinstance(exc,TelegramBadRequest) and "thread" in str(exc).lower():
                         raise
-                    if message_ids:
-                        raise  # album already sent; do not fall back and duplicate it
-                    # Fall back to text-only so the post (and a link back to VK for the
-                    # photos) isn't lost entirely.
-                    logger.warning(
-                        f"Could not send photo(s) for topic {thread_id}, falling back to text-only: {photo_err}"
-                    )
-                    message_ids.clear()
-            else:
-                logger.warning(f"Could not download any photos for topic {thread_id}, falling back to text-only")
-
-            if not photos_sent:
-                text_caption = build_caption(content, limit=MAX_TEXT, is_suggested=is_suggested)
-                text_msg = await _retry(lambda: bot.send_message(
-                    chat_id=chat_id,
-                    text=text_caption,
-                    parse_mode="HTML",
-                    message_thread_id=thread_id,
-                    disable_web_page_preview=True,
-                ))
-                message_ids.append(text_msg.message_id)
-
-                manual_keyboard = get_manual_post_keyboard(post_db_id) if post_db_id else keyboard
-                if manual_keyboard:
-                    btn_msg = await _retry(lambda: bot.send_message(
-                        chat_id=chat_id,
-                        text=(
-                            "⚠️ <b>Не удалось загрузить фото поста.</b>\n"
-                            "Проверьте оригинал в VK и разместите вручную при необходимости.\n\n"
-                            "📋 Действия с постом:"
-                        ),
-                        parse_mode="HTML",
-                        message_thread_id=thread_id,
-                        reply_markup=manual_keyboard,
-                        reply_to_message_id=text_msg.message_id,
-                    ))
-                    message_ids.insert(0, btn_msg.message_id)
-        else:
-            # ── Text-only post ──
-            caption = build_caption(content, limit=MAX_TEXT, is_suggested=is_suggested)
-            msg = await _retry(lambda: bot.send_message(
-                chat_id=chat_id,
-                text=caption,
-                parse_mode="HTML",
-                message_thread_id=thread_id,
-                reply_markup=keyboard,
-                disable_web_page_preview=True,
-            ))
-            message_ids.append(msg.message_id)
-    except Exception as e:
-        logger.error("Error sending post to topic %s: %s", thread_id, type(e).__name__)
+                    photos_failed=True
+                    if keyboard and post_db_id:
+                        keyboard=get_manual_post_keyboard(post_db_id)
+                    logger.warning("Topic media rejected; retaining full text: %s",type(exc).__name__)
+        if not photos_sent or not short:
+            msg=await _retry(lambda:bot.send_message(**destination,text=body,parse_mode="HTML",
+                disable_web_page_preview=True,reply_to_message_id=anchor,
+                **({"reply_markup":keyboard} if keyboard else {})))
+            ids.append(msg.message_id); controls=msg.message_id if keyboard else None
+            reply_anchor=anchor or msg.message_id
+            for chunk in _split_plain(remainder or "",MAX_TEXT):
+                reply=await _retry(lambda:bot.send_message(**destination,text=html.escape(chunk),parse_mode="HTML",
+                    disable_web_page_preview=True,reply_to_message_id=reply_anchor))
+                ids.append(reply.message_id)
+        elif keyboard and controls is None:
+            msg=await _retry(lambda:bot.send_message(**destination,text="📋 Действия с постом:",
+                reply_markup=keyboard,reply_to_message_id=anchor))
+            ids.append(msg.message_id); controls=msg.message_id
+        if photos_failed:
+            warning=await _retry(lambda:bot.send_message(**destination,
+                text="⚠️ Не удалось загрузить часть или все фото поста. Проверьте оригинал в VK; при необходимости разместите вручную.",
+                reply_to_message_id=anchor or (ids[0] if ids else None)))
+            ids.append(warning.message_id)
+        if controls is not None:
+            ids.remove(controls); ids.insert(0,controls)
+        return ids
+    except Exception as exc:
+        logger.error("Error sending post to topic %s: %s",thread_id,type(exc).__name__)
         raise
-
-    return message_ids
 
 
 # ── One shared renderer/sender for channel publication and moderator preview ──
@@ -504,8 +313,7 @@ async def _send_publication(
     """Shared delivery path. Only the destination differs between real and preview.
 
     Returns the existing (IDs, legacy continuation, photo failures) tuple.
-    Suggested-post overflow returns an untruncated remainder for the existing
-    linked-discussion worker. Published-wall overflow keeps the original VK link.
+    Both lanes return an untruncated remainder for the linked-discussion worker.
     """
     destination = {"chat_id":chat_id}
     if message_thread_id not in (None,1):
@@ -558,9 +366,7 @@ async def _send_publication(
             else:
                 photos_failed=True
         if not photos_sent or not fits_as_caption:
-            # Exactly the historical policy: bare album + a single expandable
-            # body. Suggestions use linked comments for any remaining text;
-            # published VK posts retain the link to their full wall original.
+            # Bare album + expandable body; remaining text goes to linked comments.
             rendered=f"<blockquote expandable>{body}</blockquote>" if photos_sent else body
             msg=await _retry(lambda: bot.send_message(
                 **destination,text=rendered,parse_mode="HTML",

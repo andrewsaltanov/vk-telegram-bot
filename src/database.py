@@ -646,8 +646,7 @@ class Database:
 
     async def get_stale_pending_continuations(self, cutoff_ts: int) -> List[dict]:
         """Pending continuations whose channel-post mirror never showed up in the
-        discussion group before `cutoff_ts` — the caller falls back to posting
-        them without threading."""
+        discussion group before `cutoff_ts` — retain unresolved content for review."""
         async with self._read(
             """
             SELECT * FROM pending_comment_continuations
@@ -955,9 +954,13 @@ class Database:
             row=await cur.fetchone()
             return dict(row) if row else None
 
-    async def claim_continuation(self, continuation_id: int) -> bool:
+    async def claim_continuation(self, continuation_id: int, *, expected_next_chunk=None,require_unmapped=False) -> bool:
         return await self._change(
-            "UPDATE pending_comment_continuations SET status='sending' WHERE id=? AND status='pending'",(continuation_id,))
+            """UPDATE pending_comment_continuations AS p SET status='sending' WHERE id=? AND status='pending'
+               AND (? IS NULL OR next_chunk=?)
+               AND (NOT ? OR NOT EXISTS(SELECT 1 FROM forwarded_channel_posts f
+                 WHERE f.channel_id=p.channel_id AND f.channel_msg_id=p.channel_msg_id))""",
+            (continuation_id,expected_next_chunk,expected_next_chunk,int(require_unmapped)))
 
     async def record_continuation_chunk(self, continuation_id: int, index: int):
         await self._change("UPDATE pending_comment_continuations SET next_chunk=? WHERE id=? AND status='sending'",(index,continuation_id))
@@ -1245,7 +1248,7 @@ class Database:
             await conn.commit()
             return result
 
-    async def direct_channel_schedule(self,config,channel_id,action,post_id,moderator_id,target_time=None):
+    async def direct_channel_schedule(self,config,channel_id,action,post_id,moderator_id,target_time=None,*,expected_reservation=None):
         from schedule_policy import build_plan,defaults
         if action not in ("next","manual"):
             raise ScheduleConflict("Это действие требует предварительного подтверждения.")
@@ -1255,6 +1258,11 @@ class Database:
             await conn.execute("PRAGMA foreign_keys=ON")
             await conn.execute("BEGIN IMMEDIATE")
             state=await self._read_plan_state(conn,channel_id,[post_id],defaults(config),now)
+            if expected_reservation is not None:
+                async with conn.execute("SELECT id,schedule_time FROM scheduled_channel_posts WHERE post_id=? AND status='pending' ORDER BY id",(post_id,)) as cur:
+                    current=tuple((r["id"],r["schedule_time"]) for r in await cur.fetchall())
+                if current!=tuple(expected_reservation):
+                    raise ScheduleConflict("Расписание объявления изменилось. Откройте свежий список слотов.")
             plan=build_plan(state,config,channel_id,action,post_ids=[post_id],target_time=target_time,created_at=now)
             result=await self._write_channel_plan(conn,plan,state,moderator_id)
             await conn.commit()

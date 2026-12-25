@@ -202,21 +202,23 @@ def get_preview_keyboard(post_db_id: int, edited: bool) -> InlineKeyboardMarkup:
 
 
 def get_calendar_keyboard(
-    post_db_id: int, slots: list[datetime]
+    post_db_id: int, slots: list[datetime], *, token: str | None = None
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     for slot in slots:
         builder.button(
             text=slot.strftime("%d.%m %H:%M"),
             callback_data=ScheduleCallback(
-                post_db_id=post_db_id, option=f"at{int(slot.timestamp())}"
+                post_db_id=post_db_id, option=f"p{token}_{int(slot.timestamp())}" if token else f"at{int(slot.timestamp())}"
             ).pack(),
         )
     builder.adjust(2)
     builder.row(
         InlineKeyboardButton(
             text="🕐 Своё время",
-            callback_data=ScheduleCallback(post_db_id=post_db_id, option="custom").pack(),
+            callback_data=ScheduleCallback(post_db_id=post_db_id, option=f"p{token}_custom" if token else "custom").pack(),
         )
     )
+    if token:
+        builder.row(InlineKeyboardButton(text="❌ Закрыть", callback_data=ScheduleCallback(post_db_id=post_db_id,option=f"p{token}_cancel").pack()))
     return builder.as_markup()

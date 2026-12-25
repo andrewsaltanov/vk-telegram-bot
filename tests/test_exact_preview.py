@@ -81,13 +81,15 @@ class TextTests(unittest.TestCase):
         self.assertIn("Продолжение описания",caption)
         prefix=rendered_text(caption).split("…",1)[0]
         self.assertEqual(raw[:len(prefix)],prefix)
-        self.assertEqual(raw[len(prefix):].strip(),remainder)
+        self.assertEqual(raw[len(prefix):],remainder)
         comments=build_continuation_messages(remainder)
         self.assertIn("КОНЕЦ",comments[-1])
         self.assertTrue(all(_rendered_units(c)<=MAX_TEXT for c in [caption,*comments]))
         wall,remaining=build_channel_caption(content,MAX_TEXT,False)
-        self.assertIsNone(remaining)
-        self.assertIn("Полный пост смотрите на стене в VK",wall)
+        self.assertIsNotNone(remaining)
+        self.assertIn("Продолжение описания",wall)
+        wall_prefix=rendered_text(wall).split("…",1)[0]
+        self.assertEqual(wall_prefix+remaining,raw)
         self.assertIn(content["post_link"],wall)
         self.assertLessEqual(_rendered_units(wall),MAX_TEXT)
 
@@ -97,7 +99,7 @@ class TextTests(unittest.TestCase):
             {"text":text,"author_link":"https://vk.com/id42","post_link":"https://vk.com/wall-11_321",
              "links":["https://example.test/abc"]},MAX_TEXT,False)
         self.assertIsNone(remaining)
-        self.assertTrue(rendered_text(body).startswith(text.strip()))
+        self.assertTrue(rendered_text(body).startswith(text))
         self.assertIn("https://vk.com/wall-11_321",body)
         self.assertIn("https://example.test/abc",body)
 
@@ -160,12 +162,40 @@ class PayloadParityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(text_calls[0]["reply_to_message_id"],1)
             self.assertTrue(text_calls[0]["text"].startswith("<blockquote expandable>"))
             self.assertLessEqual(_rendered_units(text_calls[0]["text"]),MAX_TEXT)
-            if suggested:
-                self.assertIn("Последнее слово",pa[1])
-                self.assertIn("Продолжение описания",text_calls[0]["text"])
-            else:
-                self.assertIsNone(pa[1])
-                self.assertIn("Полный пост смотрите на стене в VK",text_calls[0]["text"])
+            self.assertIn("Последнее слово",pa[1])
+            self.assertIn("Продолжение описания",text_calls[0]["text"])
+            prefix=rendered_text(text_calls[0]["text"]).split("…",1)[0]
+            self.assertEqual(prefix+pa[1],text)
+
+    async def test_moderation_superlong_both_lanes_no_truncation_or_manual_warning(self):
+        raw=("  Фраза <tag> & 😀\n\n"*600)+"КОНЕЦ"
+        for suggested in (True,False):
+            for photos in ([],["a"],["a","b"]):
+                recorder=Recorder()
+                with patch("post_sender._download_photos",new=AsyncMock(side_effect=lambda urls:[BufferedInputFile(b"x",f"{i}.jpg") for i,_ in enumerate(urls)])):
+                    ids=await send_vk_post_to_topic(recorder,GROUP,101,{"text":raw,"photos":photos,"post_link":"https://vk.com/wall-11_321"},keyboard="keyboard",is_suggested=suggested,post_db_id=2)
+                messages=[kw for method,kw in recorder.calls if method=="message"]
+                prefix=rendered_text(messages[0]["text"]).split("…",1)[0]
+                chunks=[rendered_text(kw["text"]) for kw in messages[1:]]
+                self.assertEqual(prefix+"".join(chunks),raw)
+                self.assertTrue(all(_rendered_units(kw["text"])<=MAX_TEXT for kw in messages))
+                self.assertEqual(messages[0]["reply_markup"],"keyboard")
+                self.assertNotIn("сокращён",messages[0]["text"])
+                self.assertEqual(len(ids),len(set(ids)))
+
+    async def test_moderation_partial_or_missing_photo_warns_and_one_manual_keyboard(self):
+        raw=("Длинная квартира с фото 😀  "*400)+"КОНЕЦ"
+        for files in ([],[BufferedInputFile(b"x","x.jpg")]):
+            recorder=Recorder()
+            with patch("post_sender._download_photos",new=AsyncMock(return_value=files)):
+                ids=await send_vk_post_to_topic(recorder,GROUP,101,{"text":raw,"photos":["a","b"]},keyboard="keyboard",post_db_id=2)
+            messages=[kw for method,kw in recorder.calls if method=="message"]
+            controls=[kw for _,kw in recorder.calls if kw.get("reply_markup")]
+            self.assertEqual(len(controls),1)
+            self.assertIn("Не удалось загрузить",messages[-1]["text"])
+            prefix=rendered_text(messages[0]["text"]).split("…",1)[0]
+            self.assertEqual(prefix+"".join(rendered_text(kw["text"]) for kw in messages[1:-1]),raw)
+            self.assertEqual(len(ids),len(set(ids)))
 
     async def test_photo_failure_uses_identical_full_text_fallback(self):
         text="Очень длинное объявление. " * 800 + "Последнее слово."

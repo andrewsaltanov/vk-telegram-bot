@@ -53,9 +53,9 @@ async def apply_plan(db,scheduler,config,plan,moderator_id):
     return await _install_jobs(db,scheduler,config,result)
 
 
-async def schedule_direct(db,scheduler,config,channel_id,action,post_id,moderator_id,target_time=None):
+async def schedule_direct(db,scheduler,config,channel_id,action,post_id,moderator_id,target_time=None,*,expected_reservation=None):
     """One click for next free slot or an explicit in-window time without shifts."""
-    result=await db.direct_channel_schedule(config,channel_id,action,post_id,moderator_id,target_time)
+    result=await db.direct_channel_schedule(config,channel_id,action,post_id,moderator_id,target_time,**({"expected_reservation":expected_reservation} if expected_reservation is not None else {}))
     return await _install_jobs(db,scheduler,config,result)
 
 

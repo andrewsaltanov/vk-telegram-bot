@@ -381,7 +381,7 @@ async def reset_draft(
 
 @router.callback_query(CalendarCallback.filter())
 async def show_calendar_picker(
-    callback: CallbackQuery, callback_data: CalendarCallback, db: Database, config: Config,
+    callback: CallbackQuery, callback_data: CalendarCallback, db: Database, config: Config, bot: Bot | None = None,
 ):
     post = await _load_authorized_post(callback, db, config, callback_data.post_db_id)
     if post is None:
@@ -391,20 +391,9 @@ async def show_calendar_picker(
         await callback.answer("Канал не настроен.", show_alert=True)
         return
     await callback.answer()
-    pending = await db.get_reserved_for_channel(community["channel_id"])
-    current = await db.get_pending_scheduled_for_post(post["id"])
-    policy = await channel_policy(db, config, community["channel_id"])
-    slots = policy_free_slots(
-        datetime.now(config.tz), pending, policy, days=3, limit=12,
-        exclude_record_ids={r["id"] for r in current},
-    )
-    await context_reply(callback.message,
-        f"📅 {format_policy(policy)} ({config.TIMEZONE}). "
-        + ("Выберите время. Слот будет перепроверен." if slots else
-           "Нет свободных слотов на 3 суток; можно ввести своё время."),
-        reply_markup=get_calendar_keyboard(post["id"], slots),
-        parse_mode=None,
-    )
+    from .slot_picker import open_picker
+    await open_picker(callback.message,callback.from_user.id,post,db,config,
+                      bot or getattr(callback.message,"bot",None))
 
 
 @router.message(Command("calendar"), IsAdmin())

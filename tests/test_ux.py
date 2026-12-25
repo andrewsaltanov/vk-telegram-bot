@@ -184,12 +184,17 @@ class HandlerTest(unittest.IsolatedAsyncioTestCase):
     async def test_calendar_button_encodes_absolute_time(self):
         cb = fake_callback()
         db = fake_db()
-        await editor.show_calendar_picker(cb, CalendarCallback(post_db_id=10), db, config())
+        from handlers.slot_picker import pickers,close_picker
+        bot=SimpleNamespace(delete_message=AsyncMock(),edit_message_reply_markup=AsyncMock())
+        await editor.show_calendar_picker(cb, CalendarCallback(post_db_id=10), db, config(),bot)
         markup = cb.message.reply.await_args.kwargs["reply_markup"]
         first = ScheduleCallback.unpack(markup.inline_keyboard[0][0].callback_data)
         self.assertEqual(first.post_db_id, 10)
-        self.assertTrue(first.option.startswith("at"))
-        self.assertGreater(int(first.option[2:]), int(datetime.now(timezone.utc).timestamp()))
+        self.assertTrue(first.option.startswith("p"))
+        token,ts=first.option[1:].split("_",1)
+        self.assertGreater(int(ts), int(datetime.now(timezone.utc).timestamp()))
+        self.assertIn(token,pickers)
+        await close_picker(token,bot)
 
     async def test_absolute_calendar_callback_uses_exact_time_and_rejects_stale(self):
         cb = fake_callback()

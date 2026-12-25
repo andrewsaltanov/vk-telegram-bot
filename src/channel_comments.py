@@ -1,16 +1,8 @@
-"""
-Posts the untruncated remainder of a long suggested-post caption as a
-channel comment (a reply inside the channel's linked discussion group)
-instead of the dead VK suggestion-queue link — see
-post_sender.build_channel_caption().
+"""Deliver complete overflow for both VK lanes in the confirmed linked discussion.
 
-Telegram automatically mirrors every channel post into its linked
-discussion group; we wait for that mirror to arrive (matched via
-handle_forwarded_channel_post, wired up in handlers/comments.py) and reply
-to it. If the mirror doesn't show up within PENDING_TIMEOUT_SECONDS —
-comments disabled after the fact, bot removed from the group —
-flush_stale_continuations() posts the continuation standalone instead of
-losing it.
+The automatic-forward mirror is matched durably to the original channel
+message. If no mirror arrives, the continuation stays in the database with a
+moderator alert; never send an orphan standalone discussion message.
 """
 import asyncio
 import logging
@@ -22,13 +14,14 @@ from aiogram.types import Message, MessageOriginChannel
 
 from config import Config
 from database import Database
-from post_sender import build_continuation_messages
+from post_sender import build_continuation_messages, build_legacy_continuation_messages
 from tg_utils import safe_call
 from tracked_send import SAFE_REJECTION
 
 logger = logging.getLogger(__name__)
 
 PENDING_TIMEOUT_SECONDS = 15 * 60
+FULL_TEXT_PREFIX = "\x00vk-full-text-v1\x00"
 
 # channel_id -> linked discussion group chat_id
 _linked_chat_cache: dict[int, int] = {}
@@ -49,8 +42,8 @@ async def _get_linked_chat_id(bot: Bot, channel_id: int) -> Optional[int]:
 async def queue_continuation(
     db: Database, channel_id: int, channel_msg_id: int, continuation_text: str
 ):
-    """Call right after a long suggested post is published to the channel."""
-    await db.create_pending_continuation(channel_id, channel_msg_id, continuation_text)
+    """Persist the lossless continuation before finalizing a channel send."""
+    await db.create_pending_continuation(channel_id, channel_msg_id, FULL_TEXT_PREFIX+continuation_text)
 
 
 def _forward_origin(message: Message) -> Optional[tuple[int, int]]:
@@ -86,12 +79,12 @@ async def handle_forwarded_channel_post(message: Message, db: Database):
 async def _send_continuation(
     bot: Bot, chat_id: int, reply_to_message_id: Optional[int], pending: dict, db: Database
 ):
-    if not await db.claim_continuation(pending["id"]):
+    if not await db.claim_continuation(pending["id"],expected_next_chunk=pending.get("next_chunk",0)):
         return
-    chunks = build_continuation_messages(pending["continuation_text"])
+    text=pending["continuation_text"]
+    chunks=(build_continuation_messages(text[len(FULL_TEXT_PREFIX):]) if text.startswith(FULL_TEXT_PREFIX)
+            else build_legacy_continuation_messages(text))
     start = pending.get("next_chunk",0)
-    if start:
-        reply_to_message_id = None
     try:
         for index, chunk in enumerate(chunks[start:],start=start):
             await bot.send_message(
@@ -99,7 +92,6 @@ async def _send_continuation(
                 reply_to_message_id=reply_to_message_id,disable_web_page_preview=True,
             )
             await db.record_continuation_chunk(pending["id"],index+1)
-            reply_to_message_id = None
         await db.mark_continuation_sent(pending["id"])
     except asyncio.CancelledError:
         raise
@@ -113,8 +105,7 @@ async def _send_continuation(
 
 
 async def flush_stale_continuations(bot: Bot, db: Database, config: Config):
-    """Called once per VK poll cycle: fallback-post any continuation whose
-    discussion-group mirror never showed up in time."""
+    """Deliver confirmed replies; retain unresolved continuations for review."""
     ready = await db.get_ready_continuations()
     handled = {r["id"] for r in ready}
     for row in ready:
@@ -123,16 +114,12 @@ async def flush_stale_continuations(bot: Bot, db: Database, config: Config):
     for row in await db.get_stale_pending_continuations(cutoff):
         if row["id"] in handled:
             continue
-        linked_chat_id = await _get_linked_chat_id(bot, row["channel_id"])
-        if not linked_chat_id:
-            logger.warning(
-                f"Continuation {row['id']}: no linked discussion group for channel "
-                f"{row['channel_id']}, marking failed"
-            )
+        # No confirmed reply anchor. A standalone discussion message would
+        # lose its association with the listing and can confuse subscribers.
+        if await db.claim_continuation(row["id"],require_unmapped=True):
             await db.mark_continuation_failed(row["id"])
-            await _notify_continuation_failed(bot, db, config, row["channel_id"])
-            continue
-        await _send_continuation(bot, linked_chat_id, None, row, db)
+            await _notify_continuation_failed(bot,db,config,row["channel_id"])
+
 
 
 async def _notify_continuation_failed(bot: Bot, db: Database, config: Config, channel_id: int):
@@ -143,8 +130,9 @@ async def _notify_continuation_failed(bot: Bot, db: Database, config: Config, ch
         bot.send_message(
             chat_id=config.GROUP_ID,
             text=(
-                "⚠️ Не удалось опубликовать продолжение комментария к посту — "
-                f"проверьте обсуждения канала «{community.get('name', channel_id)}»"
+                "⚠️ Продолжение объявления сохранено, но не отправлено: "
+                f"нет подтверждённого сообщения в обсуждении канала «{community.get('name', channel_id)}». "
+                "Проверьте связь обсуждения с каналом; отдельное сообщение без привязки не отправлялось."
             ),
             message_thread_id=community["published_topic_id"],
         ),
