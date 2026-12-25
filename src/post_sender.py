@@ -402,9 +402,10 @@ async def send_vk_post_to_topic(
                         ))
                         message_ids.append(msg.message_id)
                     else:
-                        media = [InputMediaPhoto(media=f) for f in files]
-                        media[0].caption = caption
-                        media[0].parse_mode = "HTML"
+                        # Modern aiogram Telegram models are immutable; build
+                        # the first photo with its caption in the constructor.
+                        media = [InputMediaPhoto(media=f, caption=caption, parse_mode="HTML") if i==0
+                                 else InputMediaPhoto(media=f) for i,f in enumerate(files)]
                         msgs = await _retry(lambda: bot.send_media_group(
                             chat_id=chat_id,
                             media=media,
@@ -539,10 +540,8 @@ async def _send_publication(
                         if caption and report_keyboard and subscriber_layout is not None and not preview:
                             subscriber_layout["report_anchor_id"]=msg.message_id
                     else:
-                        media=[InputMediaPhoto(media=f) for f in files]
-                        if caption:
-                            media[0].caption=caption
-                            media[0].parse_mode="HTML"
+                        media=[InputMediaPhoto(media=f,caption=caption,parse_mode="HTML") if i==0 and caption
+                               else InputMediaPhoto(media=f) for i,f in enumerate(files)]
                         msgs=await _retry(lambda: bot.send_media_group(**destination,media=media))
                         message_ids.extend(m.message_id for m in msgs)
                         album_anchor_id=msgs[0].message_id
